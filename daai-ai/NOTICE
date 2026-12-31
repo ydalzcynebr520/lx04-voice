@@ -1,0 +1,15 @@
+大爱AI
+Design reference (MIT): open-speaker-llm/xiaomi_ai_llm (revision 7d1089b)
+  https://github.com/open-speaker-llm/xiaomi_ai_llm
+  Copyright (c) 2026 open-speaker-llm
+  License text: LICENSES/xiaomi_ai_llm-MIT.txt
+
+We drew on its native-first design, explicit session boundaries, history
+commits after playback confirmation, and bounded diagnostics. No upstream
+code, device-specific shell scripts, firmware, private materials, or model
+credentials are included.
+
+Not included; users install it themselves if needed:
+
+  VB-CABLE, VB-Audio (Vincent Burel), donationware
+    https://vb-audio.com/Cable/

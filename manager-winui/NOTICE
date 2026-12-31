@@ -1,0 +1,10 @@
+manager-winui
+License: MIT (see LICENSE)
+
+Third-party runtime components:
+  Microsoft Windows App SDK / WinUI 3 runtime libraries, redistributed under
+  their respective Microsoft license terms as runtime dependencies.
+
+Separately installed software (not included):
+  VB-CABLE, VB-Audio (Vincent Burel), donationware
+    https://vb-audio.com/Cable/

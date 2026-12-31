@@ -1,0 +1,6 @@
+build/
+pc/artifacts/LX04Manager/data/
+*.log
+*.obj
+*.pdb
+*.ilk

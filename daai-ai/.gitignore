@@ -1,0 +1,14 @@
+# Local Android/Gradle outputs
+**/build/
+.gradle/
+local.properties
+out/
+artifacts/
+
+# Private signing material is supplied from outside the checkout.
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.key
+*.pem

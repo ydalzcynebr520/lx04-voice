@@ -1,0 +1,8 @@
+mic-bridge
+License: MIT (see LICENSE)
+
+Third-party components and separately installed software:
+
+  VB-CABLE, VB-Audio (Vincent Burel), donationware
+    https://vb-audio.com/Cable/
+    Not included; users install the driver themselves if needed.

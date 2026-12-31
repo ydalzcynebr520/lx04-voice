@@ -1,0 +1,8 @@
+/lx04-mic.apk
+/key.jks
+/build/
+/out/
+/out-test/
+/artifacts/
+__pycache__/
+*.class
