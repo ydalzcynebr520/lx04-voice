@@ -45,4 +45,6 @@ LX04 语音交互组合项目，将设备端 Android 应用、Windows 桥接与�
 - [mic-bridge](mic-bridge/README.md)
 - [manager-winui](manager-winui/README.md)
 
-各子项目的许可证与第三方声明保留在对应目录中（`LICENSE`、`NOTICE`、`LICENSES/`）。
+## 许可证
+
+除子目录内另有声明外，本项目采用 MIT 许可，见 [LICENSE](LICENSE)。各子项目的许可证与第三方声明保留在对应目录中（`LICENSE`、`NOTICE`、`LICENSES/`）。

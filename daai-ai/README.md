@@ -60,5 +60,5 @@ adb -s <device-ip>:5555 shell content call --uri content://com.lx04.ai.cfg --met
 - [核心说明](core/README.md) · [安全说明](SECURITY.md)
 - 模型请求、联网搜索与工具调用会把授权范围内的数据发送到用户配置的服务；请使用可信 HTTPS 服务并保护凭据。
 - 控制广播要求 `INJECT_EVENTS` 权限；配置 Provider 仅允许核心自身、同签名设置应用、root、shell 与 system 访问。
-- 本仓库未另行声明许可证，使用与分发遵循原项目要求；设计参考声明与许可证原文见 [NOTICE](NOTICE) 与 [LICENSES](LICENSES/)。
+- 项目根目录采用 MIT 许可，见 [LICENSE](../LICENSE)；第三方声明与许可证原文见 [NOTICE](NOTICE) 与 [LICENSES](LICENSES/)。
 - 真机语音链路、唤醒/播报恢复、模型服务连通性与不同 ROM 差异需在真机上回归验证。
