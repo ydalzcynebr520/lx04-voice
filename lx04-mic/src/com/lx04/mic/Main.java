@@ -72,8 +72,8 @@ public class Main extends Activity {
         clockSlot.addView(time, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
         orb = new VoiceOrb(this);
         orb.setVisibility(View.GONE);
-        clockSlot.addView(orb, new FrameLayout.LayoutParams(304, 76, Gravity.CENTER));
-        row.addView(clockSlot, new LinearLayout.LayoutParams(304, -1));
+        clockSlot.addView(orb, new FrameLayout.LayoutParams(420, 112, Gravity.CENTER));
+        row.addView(clockSlot, new LinearLayout.LayoutParams(420, -1));
 
         LinearLayout side = new LinearLayout(this);
         side.setOrientation(LinearLayout.VERTICAL);
@@ -121,7 +121,6 @@ public class Main extends Activity {
     private View controls() {
         LinearLayout row = row();
         mic = pill(null);
-        mic.setContentDescription("由电脑占用状态自动切换");
         row.addView(mic, new LinearLayout.LayoutParams(182, -1));
         mute = pill(v -> {
             mute(!muted());
@@ -318,7 +317,7 @@ public class Main extends Activity {
         b.setPadding(18, 0, 10, 0);
         b.setCompoundDrawablePadding(10);
         b.setBackground(panel(16));
-        b.setOnClickListener(action);
+        if (action != null) b.setOnClickListener(action);
         return b;
     }
 

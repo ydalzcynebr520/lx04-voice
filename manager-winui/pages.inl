@@ -155,21 +155,30 @@ void Desk::audio(StackPanel p){
     auto service=card(p,L"桥接服务",L"\uE839");
     auto state=add(service,columns({0,-1},14));bind(state,L"bridge",16,ink,600);
     Grid::SetColumn(bind(state,L"bridgeNote",13,muted,400,L""),1);
+    fact(service,L"监听状态",L"monitor");
+    fact(service,L"最近错误",L"bridgeError");
     auto ops=line(service);
     button(ops,L"检查服务",[this]{bridge(Service::Check);},L"\uE9D9");
-    button(ops,L"启动服务",[this]{bridge(Service::Start);},L"\uE768",true);
-    button(ops,L"停止服务",[this]{bridge(Service::Stop);});
-    button(ops,L"重启服务",[this]{bridge(Service::Restart);});
+    startService=button(ops,L"启动服务",[this]{bridge(Service::Start);},L"\uE768",true);
+    stopService=button(ops,L"停止服务",[this]{bridge(Service::Stop);});
+    restartService=button(ops,L"重启服务",[this]{bridge(Service::Restart);});
     button(ops,L"更新部署",[this]{bridge(Service::Deploy);},L"\uE896");
     auto log=line(service);
     button(log,L"查看日志",[this]{logs(false);},L"\uE9D5");
     button(log,L"最近错误",[this]{logs(true);});
-    button(log,L"打开日志目录",[this]{launch(bridgeDir().wstring());},L"\uE8B7",false,false);
+    button(log,L"打开日志目录",[this]{
+        act(L"定位日志目录",[](auto& ctx){return Fields{{L"folder",bridgeLogs(ctx.cfg).wstring()}};},
+            [this](auto& data){launch(data.at(L"folder"));},TaskMode::PageRead,true);
+    },L"\uE8B7");
+    copyReport=button(log,L"复制脱敏诊断",[this]{copyDiagnostic();},L"\uE8C8");
+    serviceButtons();
     auto pair=pairGrid(p,766);
     auto endpoint=card(pair,L"Windows 音频",L"\uE7F5"),mic=card(pair,L"音箱麦克风",L"\uE720");
     Grid::SetColumn(pair.Children().GetAt(1).as<FrameworkElement>(),1);
     fact(endpoint,L"VB-CABLE",L"cable");fact(endpoint,L"蓝牙音箱",L"bluetooth");
-    fact(endpoint,L"默认录音",L"default");fact(endpoint,L"录音占用",L"busy");
+    fact(endpoint,L"系统默认输入",L"default");fact(endpoint,L"CABLE 占用",L"busy");
+    fact(endpoint,L"CABLE 进程",L"captureOwner");
+    bind(endpoint,L"defaultHint",13,muted,400,L"");
     button(endpoint,L"声音设置",[this]{launch(L"ms-settings:sound");},L"\uE713",false,false);
     fact(mic,L"UDP 控制",L"udp");fact(mic,L"应答地址",L"peer");fact(mic,L"控制端口",L"port");
     note(mic,L"手动开关麦克风前，请先停止桥接服务。");
@@ -350,10 +359,13 @@ void Desk::settingsPage(StackPanel p){
         auto next=form();
         act(L"保存设置",[next](auto&){checkControlPort(next.port);next.save();return Fields{};},[this,next](auto&){
             options.targetReady=true;set(L"targetWarning",L"");candidate={};
+            canStart=canStop=false;diagnostic.clear();occupancy.clear();serviceButtons();
             cfg=next;fillForm(next);aiValues.clear();if(editor)updateEditor();set(L"serial",cfg.serial);set(L"port",to_wstring(cfg.port));
             if(screen){show(screen,false);screen.Source(nullptr);}
             for(auto key:{L"adb",L"model",L"held",L"wake",L"overlay",L"micService",L"record",L"micVersion",L"ai",
-                    L"coreVersion",L"settingsVersion",L"ping",L"bridge",L"bridgeSource",L"udp",L"peer"})set(key,L"待检测");
+                    L"coreVersion",L"settingsVersion",L"ping",L"bridge",L"bridgeSource",L"udp",L"peer",
+                    L"monitor",L"bridgeError",L"captureOwner",L"busy",L"cable",L"bluetooth",L"default",
+                    L"defaultHint"})set(key,L"待检测");
             for(auto key:{L"bridgeNote",L"deviceNote",L"status",L"system"})set(key,L"");
             invalidate();status(L"连接设置已保存");
         },TaskMode::Protected,true);

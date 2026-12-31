@@ -20,9 +20,12 @@ function Assert-LXPlainPath([string]$Path) {
         }
     }
 }
+Assert-LXPlainPath $Build
 Assert-LXDirectory $Build -Create
-Assert-LXDirectory $Artifacts -Create
-Assert-LXPlainPath (Join-Path $Artifacts 'lx04-mic.exe')
+if (!$TestOnly) {
+    Assert-LXPlainPath (Join-Path $Artifacts 'lx04-mic.exe')
+    Assert-LXDirectory $Artifacts -Create
+}
 $Original = @{}
 Get-ChildItem Env: | ForEach-Object { $Original[$_.Name] = $_.Value }
 function Assert-BuildExit([string]$Step) {
@@ -49,12 +52,13 @@ try {
     }
     $Flags = '/nologo','/std:c++20','/permissive-','/utf-8','/W4','/WX','/EHsc','/MT','/O1','/Gy','/Gw',
              '/DUNICODE','/D_UNICODE','/D_WIN32_WINNT=0x0A00','/guard:cf','/MP','/c'
+    if ($TestOnly) { $Flags += '/DLX04_OFFLINE_TEST' }
     $Objects = 'base.obj','control.obj','audio.obj','monitor.obj','vectors.obj'
     $Link = '/nologo','/incremental:no','/opt:ref','/opt:icf','/dynamicbase','/nxcompat','/guard:cf','/Brepro',
             'ws2_32.lib','bcrypt.lib','iphlpapi.lib','advapi32.lib','ole32.lib','uuid.lib','user32.lib','shell32.lib'
-    & cl.exe @Flags ..\base.cpp ..\control.cpp ..\audio.cpp ..\monitor.cpp ..\vectors.cpp ..\main.cpp ..\test_native.cpp
+    & cl.exe @Flags ..\base.cpp ..\control.cpp ..\audio.cpp ..\monitor.cpp ..\vectors.cpp ..\main.cpp ..\test_native.cpp ..\test_sessions.cpp
     Assert-BuildExit 'compile'
-    & link.exe @Link @Objects test_native.obj /subsystem:console /out:test_native.exe
+    & link.exe @Link base.obj control.obj audio.obj vectors.obj test_sessions.obj test_native.obj /subsystem:console /out:test_native.exe
     Assert-BuildExit 'link tests'
     & link.exe @Link @Objects main.obj /subsystem:windows /out:lx04-mic.exe
     Assert-BuildExit 'link bridge'
@@ -72,14 +76,19 @@ try {
     Assert-BuildExit 'link isolated CLI'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File ..\test_install.ps1
     Assert-BuildExit 'installer lifecycle tests'
+    if ($TestOnly) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File ..\test_lifecycle.ps1
+        Assert-BuildExit 'loopback lifecycle tests'
+    }
     if (!$Python) {
         $py = Get-Command python.exe -ErrorAction SilentlyContinue
-        if ($py) { $Python = $py.Source }
+        if ($py -and $py.Source -notlike '*\Microsoft\WindowsApps\*') { $Python = $py.Source }
     }
     if ($Python -and (Test-Path -LiteralPath $Python -PathType Leaf)) {
-        & $Python -B -X utf8 ..\test_switcher.py
+        $env:LX04_CLI_OFFLINE_TEST = if ($TestOnly) { '1' } else { '0' }
+        & $Python -B -S -X utf8 ..\test_switcher.py
         Assert-BuildExit 'Python compatibility tests'
-        & $Python -B -X utf8 ..\test_cli.py
+        & $Python -B -S -X utf8 ..\test_cli.py
         Assert-BuildExit 'CLI integration tests'
     } else {
         Write-Warning "Python tests skipped. Supply -Python <python.exe> to include them."

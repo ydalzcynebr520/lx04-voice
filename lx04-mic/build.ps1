@@ -15,16 +15,31 @@ if (!$SdkRoot) { $SdkRoot = $env:ANDROID_SDK_ROOT }
 $SuiteRoot = $PSScriptRoot
 $Artifacts = Join-Path $PSScriptRoot 'artifacts'
 . "$PSScriptRoot\AndroidBuild.ps1"
-if (Test-Path -LiteralPath $KeyStore) { $KeyStore = (Resolve-Path -LiteralPath $KeyStore).Path }
+if (!$TestOnly -and !$Unsigned -and (Test-Path -LiteralPath $KeyStore)) {
+    $KeyStore = (Resolve-Path -LiteralPath $KeyStore).Path
+}
 Push-Location $PSScriptRoot
 try {
     Initialize-AndroidBuild
     New-AndroidOutput
-    $pure = 'Dsp','Echo','Adpcm','Net','MicState','MicCue','OrbBounds','BroadcastControl' |
+    $pure = 'Dsp','Echo','Adpcm','Adb','Net','MicState','MicCue','OrbBounds','BroadcastControl' |
         ForEach-Object { "src\com\lx04\mic\$_.java" }
-    & "$JavaHome\bin\javac.exe" --release 8 -encoding UTF-8 -d out\test $pure test\com\lx04\mic\SelfTest.java
+    & "$JavaHome\bin\javac.exe" --release 8 -encoding UTF-8 -d out\test $pure test\com\lx04\mic\SelfTest.java test\com\lx04\mic\AdbTest.java
     Assert-AndroidStep
+    $cueSource = Get-Content -Raw -Encoding UTF8 src\com\lx04\mic\CuePlayer.java
+    $cueCode = $cueSource -replace '(?s)/\*.*?\*/|//[^\r\n]*', ' '
+    if ($cueCode -match 'Audio_?Focus') {
+        throw 'CuePlayer.java must not request, abandon or manage Android audio focus.'
+    }
+    if ($cueCode -match '\b(AudioTrack|MediaPlayer)\b') {
+        throw "CuePlayer.java uses $($Matches[1]). Use SoundPool to avoid disrupting PC A2DP on Android 8.1."
+    }
+    if ($cueCode -notmatch '\bnew\s+(?:android\.media\.)?SoundPool\s*(?:\.\s*Builder\s*)?\(') {
+        throw 'CuePlayer.java must create a SoundPool for local microphone cues.'
+    }
     & "$JavaHome\bin\java.exe" -cp out\test com.lx04.mic.SelfTest
+    Assert-AndroidStep
+    & "$JavaHome\bin\java.exe" -cp out\test com.lx04.mic.AdbTest
     Assert-AndroidStep
     if ($TestOnly) { return }
     Build-AndroidApk AndroidManifest.xml res src 'com.lx04.mic' '1.0.0' 10000 -Mic

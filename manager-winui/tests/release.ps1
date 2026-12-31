@@ -1,8 +1,10 @@
 # Validate rejects against a private manifest. No deployment or edits to actual release files.
+param([string]$Manifest)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath("$PSScriptRoot\..")
 . "$repo\tools\Release-Files.ps1"
-$original = @(Get-Content -LiteralPath "$repo\$managerDir\SHA256SUMS.txt" -Encoding ASCII)
+if (!$Manifest) { $Manifest = "$repo\$managerDir\SHA256SUMS.txt" }
+$original = @(Get-Content -LiteralPath $Manifest -Encoding ASCII)
 $SuiteRoot = [IO.Path]::GetFullPath("$PSScriptRoot\..\build\release-fixture")
 Assert-LXPlainPath "$SuiteRoot\$managerDir"
 $null = [IO.Directory]::CreateDirectory("$SuiteRoot\$managerDir")

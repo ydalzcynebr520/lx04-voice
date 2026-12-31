@@ -224,6 +224,10 @@ void portableTests(){
     atomicWrite(log,"old\napiKey=fixture\nlatest\n");
     auto lines=tail(log,2);
     require(lines.ends_with(L"latest")&&lines.find(L"old")==S::npos&&lines.find(L"fixture")==S::npos,L"Log tail or redaction");
+    atomicWrite(log,std::string(530000,'x')+"\nlast line\n");
+    require(tail(log,10)==L"last line",L"Partial line exposed from truncated log");
+    atomicWrite(log,"");
+    require(tail(log,1).empty(),L"Empty log failed");
 }
 void exerciseAI(Context const& ctx,Path const& folder){
     auto ai=device(ctx,Page::AI);

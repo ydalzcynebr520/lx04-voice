@@ -9,9 +9,17 @@
 
 namespace lx {
 static void sign(BYTE* data, ULONG len) {
+#ifndef LX04_OFFLINE_TEST
     BYTE key[] = "LX04-MIC-BROADCAST-V1-2026";
+#endif
     BYTE digest[32];
-    check(BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE, key, sizeof(key) - 1, data, len,
+    check(BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE,
+#ifdef LX04_OFFLINE_TEST
+                     nullptr, 0,
+#else
+                     key, sizeof(key) - 1,
+#endif
+                     data, len,
                      digest, sizeof(digest)), "HMAC-SHA256");
     memcpy(data + len, digest, 16);
 }
@@ -56,6 +64,7 @@ static string ipText(ULONG ip) {
 }
 static vector<ULONG> broadcasts() {
     vector<ULONG> targets{INADDR_BROADCAST};
+#ifndef LX04_OFFLINE_TEST
     ULONG bytes = 0;
     if (GetIpAddrTable(nullptr, &bytes, FALSE) == ERROR_INSUFFICIENT_BUFFER) {
         vector<BYTE> buf(bytes);
@@ -72,6 +81,7 @@ static vector<ULONG> broadcasts() {
             }
         }
     }
+#endif
     return targets;
 }
 static wstring peerPath(USHORT port) {
@@ -93,7 +103,7 @@ static void remember(USHORT port, ULONG ip) {
     if (cached(port) == ip) return;
     wstring path = peerPath(port), temp = path + L"." + to_wstring(GetCurrentProcessId()) + L".tmp";
     Handle h(CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr));
-    if (h.get() == INVALID_HANDLE_VALUE) { log("地址缓存不可写 " + utf8(temp), true); return; }
+    if (h.get() == INVALID_HANDLE_VALUE) { log("地址缓存不可写", true); return; }
     string bytes = ipText(ip) + "\n";
     DWORD written;
     bool ok = WriteFile(h.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr)
@@ -101,7 +111,7 @@ static void remember(USHORT port, ULONG ip) {
     h.reset();
     if (!ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(temp.c_str());
-        log("无法更新地址缓存 " + utf8(path), true);
+        log("无法更新地址缓存", true);
     }
 }
 
@@ -119,6 +129,17 @@ static bool waitOrCancel(HANDLE target, HANDLE cancel, DWORD ms) {
 // Only PING uses broadcast. ON/OFF never enable SO_BROADCAST, even for a stale cache file.
 static ULONG exchange(Action action, const vector<ULONG>& targets, USHORT port, HANDLE cancel,
                       bool discovery, int attempts, bool* pending = nullptr) {
+    cancelled(cancel);
+    if (!discovery) {
+        auto directed = broadcasts();
+        if (targets.size() != 1 || !unicast(targets.front()) ||
+            std::find(directed.begin(), directed.end(), targets.front()) != directed.end())
+            return 0;
+    }
+#ifdef LX04_OFFLINE_TEST
+    if (discovery || targets.front() != htonl(INADDR_LOOPBACK))
+        throw std::runtime_error("离线测试只允许回环地址");
+#endif
     Handle ready = event();
     Socket s(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
     BOOL yes = TRUE, no = FALSE;
@@ -141,6 +162,7 @@ static ULONG exchange(Action action, const vector<ULONG>& targets, USHORT port, 
         bool sent = false;
         int error = 0;
         for (ULONG ip : targets) {
+            cancelled(cancel);
             sockaddr_in dst{};
             dst.sin_family = AF_INET;
             dst.sin_addr.s_addr = ip;
@@ -207,10 +229,9 @@ void Control::send(Action action, HANDLE cancel) {
         const char* name = action == On ? "MIC_ON" : action == Off ? "MIC_OFF" : "PING";
         if (!pinned || (action != Ping && !exchange(action, {pinned}, options.port, cancel, false, 3,
                                                      action == On ? &pending : nullptr))) {
-            throw std::runtime_error(string("UDP ") + name + " 未收到匹配的认证 ACK，目标 " +
-                                     (pinned ? ipText(pinned) : "PING 发现") + " 端口 " + to_string(options.port));
+            throw std::runtime_error(string("UDP ") + name + " 未收到匹配的认证 ACK，端口 " + to_string(options.port));
         }
-        log(string(name) + " (udp " + ipText(pinned) + " ack)");
+        log(string(name) + " (udp ack)");
     }
     if (action == Off) {
         pending = false;
@@ -249,13 +270,12 @@ static wstring quote(const wstring& arg) {
     result.append(2 * slashes, L'\\');
     return result + L"\"";
 }
-string runAdb(const wstring& path, const vector<wstring>& args, HANDLE cancel, DWORD timeout) {
+string runAdb(const wstring& path, const vector<wstring>& args, HANDLE cancel, DWORD timeout, bool* launched) {
     cancelled(cancel);
     wstring cmd = quote(path);
     for (auto& v : args) cmd += L" " + quote(v);
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE read, write;
-    // Buffer the entire accepted reply so even a full-size writer can exit before we read.
     constexpr DWORD maxReply = 65536;
     if (!CreatePipe(&read, &write, &sa, maxReply + 1)) fail("adb pipe", GetLastError());
     Handle rx(read), tx(write);
@@ -278,29 +298,44 @@ string runAdb(const wstring& path, const vector<wstring>& args, HANDLE cancel, D
     if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             handles, sizeof(handles), nullptr, nullptr)) fail("adb handles", GetLastError());
     PROCESS_INFORMATION pi{};
+    cancelled(cancel);
     if (!CreateProcessW(path.c_str(), cmd.data(), nullptr, nullptr, TRUE,
                         CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &si.StartupInfo, &pi))
-        fail("无法启动 adb " + utf8(path), GetLastError());
+        fail("无法启动 adb", GetLastError());
+    if (launched) *launched = true;
     Handle process(pi.hProcess), thread(pi.hThread);
     tx.reset();
+    string response;
     try {
-        if (!waitOrCancel(process.get(), cancel, timeout)) throw std::runtime_error("adb 执行超时");
+        Tick deadline = now() + timeout;
+        bool done = false;
+        for (;;) {
+            cancelled(cancel);
+            if (!remaining(deadline)) throw std::runtime_error("adb 执行超时");
+            DWORD available = 0;
+            if (!PeekNamedPipe(read, nullptr, 0, nullptr, &available, nullptr) && GetLastError() != ERROR_BROKEN_PIPE)
+                fail("adb pipe size", GetLastError());
+            if (available) {
+                if (available > maxReply - response.size()) throw std::runtime_error("adb 输出过长");
+                char chunk[8192];
+                DWORD got = 0;
+                if (!ReadFile(read, chunk, std::min<DWORD>(available, sizeof(chunk)), &got, nullptr))
+                    fail("adb read", GetLastError());
+                response.append(chunk, got);
+                continue;
+            }
+            // An adb server descendant can retain a writer. Never wait for EOF.
+            if (done) break;
+            done = waitOrCancel(process.get(), cancel, std::min<DWORD>(20, remaining(deadline)));
+        }
     } catch (...) {
         // Only this command's client handle. Never kill a shared adb server or another bridge.
         if (TerminateProcess(process.get(), ERROR_CANCELLED)) WaitForSingleObject(process.get(), 1000);
         throw;
     }
-    // Do not wait for EOF: a descendant of adb could still hold the write handle.
-    DWORD available = 0, got = 0;
-    if (!PeekNamedPipe(read, nullptr, 0, nullptr, &available, nullptr) && GetLastError() != ERROR_BROKEN_PIPE)
-        fail("adb pipe size", GetLastError());
-    if (available > maxReply) throw std::runtime_error("adb 输出过长");
-    string response(available, '\0');
-    if (available && !ReadFile(read, response.data(), available, &got, nullptr)) fail("adb read", GetLastError());
-    response.resize(got);
     DWORD code = 0;
     if (!GetExitCodeProcess(process.get(), &code) || code != 0)
-        throw std::runtime_error("adb 退出码 " + to_string(code) + " " + response.substr(0, 512));
+        throw std::runtime_error("adb 退出码 " + to_string(code));
     return response;
 }
 bool adbSuccess(string s) {
@@ -326,10 +361,10 @@ void Control::adbSend(Action action, HANDLE cancel) {
     for (int attempt = 0; ; ++attempt) {
         cancelled(cancel);
         try {
-            if (action == On) pending = true;
             string s = runAdb(adbPath, {L"-s", options.serial, L"shell", L"am", L"broadcast",
-                L"-n", L"com.lx04.mic/.ControlReceiver", L"-a", L"com.lx04.mic.action." + name}, cancel, budget());
-            if (!adbSuccess(s)) throw std::runtime_error("adb 广播失败 " + s.substr(0, 512));
+                L"-n", L"com.lx04.mic/.ControlReceiver", L"-a", L"com.lx04.mic.action." + name}, cancel, budget(),
+                action == On ? &pending : nullptr);
+            if (!adbSuccess(s)) throw std::runtime_error("adb 广播未确认 " + utf8(name));
             log("adb " + utf8(name) + " OK");
             return;
         } catch (const std::exception&) {

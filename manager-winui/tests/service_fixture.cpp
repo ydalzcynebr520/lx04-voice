@@ -99,6 +99,8 @@ void exercise(){
         refused([&]{call(Service::Stop);});
     }
     auto quick=service(ctx,Service::Status);
+    require(quick.at(L"monitor").find(L"旧版")!=S::npos&&quick.at(L"canStart")==L"0"&&
+            quick.at(L"canStop")==L"1",L"Legacy listener or controls misreported");
     require(!quick.contains(L"bridgeInfo")&&quick.at(L"bridge")==L"运行中"&&quick.at(L"bridgeSource")==L"安装版"&&
             one()==first,L"Unexpected background detail scan");
     require(service(ctx,Service::Check).contains(L"bridgeInfo"),L"Missing manual diagnostics");
@@ -132,6 +134,19 @@ void exercise(){
     require(call(Service::Deploy)==L"运行中" && digest(installed)==digest(artifact),L"Deployment failed");
     require(readLink(linkPath()).text()==installed.wstring()+L" --port 40001",L"Link arguments not updated");
     auto second=one();
+    atomicWrite(staging/L"last-error.txt","Capture session fixture-detail\n");
+    require(service(ctx,Service::Status).at(L"bridgeError")==L"录音监视器异常",L"Session error not classified");
+    {
+        Handle held{CreateFileW((staging/L"last-error.txt").c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr)};
+        require(held && service(ctx,Service::Status).at(L"bridgeError")==L"错误记录不可读",L"Unreadable error reported as historical");
+    }
+    atomicWrite(staging/L"last-error.txt","WASAPI padding 192.0.2.10 private-path\n");
+    auto nativeStatus=service(ctx,Service::Status);
+    auto report=nativeStatus.at(L"diagnostic");
+    require(nativeStatus.at(L"monitor").starts_with(L"正在监听")&&nativeStatus.at(L"canStart")==L"0"&&
+            nativeStatus.at(L"canStop")==L"1"&&report.find(L"VB-CABLE")!=S::npos&&
+            report.find(L"192.0.2.10")==S::npos&&report.find(L"private-path")==S::npos&&
+            report.find(staging.wstring())==S::npos,L"Unsafe diagnostic or incorrect listener");
     auto saved=ownedLink(ctx.cfg);
     auto wrong=ctx.cfg;wrong.port=38888;
     ensureLink(wrong,saved);
@@ -178,13 +193,22 @@ void exercise(){
     require(service(ctx,Service::Unlink).at(L"linked")==L"0",L"Login toggle did not reflect removal");
     require(!fs::exists(linkPath())&&one()==third,L"Unlink changed daemon");
     require(call(Service::Stop)==L"已停止",L"Native stop failed");
+    auto idle=service(ctx,Service::Status);
+    require(idle.at(L"monitor")==L"未监听"&&idle.at(L"canStart")==L"1"&&idle.at(L"canStop")==L"0",
+            L"Stopped service still actionable");
     stopped(third);requireFree();
+    {
+        Handle stopping{CreateEventW(nullptr,TRUE,TRUE,stopName)};
+        require(stopping && service(ctx,Service::Status).at(L"canStart")==L"0",L"Start allowed during shutdown");
+    }
     atomicWrite(root/L"hold-ready","1");
     S message;
     try{call(Service::Start);}catch(Failure const& e){message=e.message;}
     fs::remove(root/L"hold-ready");
     auto pending=one();
     auto details=service(ctx,Service::Check);
+    require(details.at(L"canStart")==L"0"&&details.at(L"canStop")==L"1"&&
+            !details.at(L"monitor").starts_with(L"正在监听"),L"Unready service misclassified");
     require(call(Service::Stop)==L"已停止",L"Unready fixture did not exit cooperatively");
     stopped(pending);requireFree();
     require(message.find(L"PID "+to_wstring(pending)+L" 仍在运行")!=S::npos &&

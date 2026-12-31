@@ -5,6 +5,7 @@
 #include <fstream>
 
 using namespace lx;
+namespace lx { void sessionTests(); }
 static int passed = 0;
 #define REQUIRE(expr) do { if (!(expr)) throw std::runtime_error( \
     "line " + to_string(__LINE__) + " " #expr); ++passed; } while (0)
@@ -52,7 +53,10 @@ static void arguments() {
     REQUIRE(sim.mode == Mode::simulate && sim.simulate == 150 && !sim.debounce && sim.noAudio);
     auto debug = cli({L"lx04-mic", L"--transport", L"adb", L"--serial", L"other", L"--mic=off"});
     REQUIRE(debug.adb && debug.serial == L"other" && debug.mode == Mode::off);
-    for (auto arg : {L"--poll=nan", L"--retry=-1", L"--port=65536", L"--mic=talk", L"--check=0"}) {
+    REQUIRE(cli({L"mic", L"--linger=.8"}).linger == 800 && !defaults.linger);
+    REQUIRE(cli({L"mic", L"--linger", L"5"}).linger == 5000);
+    REQUIRE(cli({L"mic", L"--linger=.0001"}).linger == 1);
+    for (auto arg : {L"--poll=nan", L"--retry=-1", L"--port=65536", L"--mic=talk", L"--check=0", L"--linger=5.1"}) {
         bool rejected = false;
         try { cli({L"lx04-mic", arg}); } catch (const std::runtime_error&) { rejected = true; }
         REQUIRE(rejected);
@@ -120,6 +124,7 @@ static void switching() {
     REQUIRE(s.sample({}, 7000) == Task::wait);
     REQUIRE(s.sample({}, 11999) == Task::wait);
     REQUIRE(s.sample({}, 12000) == Task::release);
+    REQUIRE(s.reason == Release::unknownGrace && string(reasonName(s.reason)) == "unknown_grace");
     s.finished(12000, false, true);
     REQUIRE(s.offDeadline == 37000);
     REQUIRE(s.sample(true, 13000) == Task::wait && s.due == 15000);
@@ -134,6 +139,7 @@ static void switching() {
     REQUIRE(s.sample(true, 16001) == Task::activate);
     s.started(16001);
     REQUIRE(s.sample({}, 16002, true) == Task::release);
+    REQUIRE(s.reason == Release::link && string(reasonName(s.reason)) == "link");
     s.finished(16002, true, false);
     REQUIRE(s.retryAt == 19002 && s.ons == 2 && s.offs == 2);
     REQUIRE(s.sample(true, 16003) == Task::wait && s.due == 19002);
@@ -157,6 +163,23 @@ static void switching() {
     REQUIRE(fast.sample(true, 0) == Task::activate);
     fast.started(0);
     REQUIRE(fast.sample(false, 0) == Task::release);
+    Switch jitter{1200,3000,800};
+    jitter.sample({}, 10);
+    jitter.due = 42;
+    jitter.started(20);
+    REQUIRE(!jitter.unknown && !jitter.since && !jitter.due && !jitter.retryAt);
+    REQUIRE(jitter.sample(false, 30) == Task::wait && jitter.due == 2030);
+    REQUIRE(jitter.sample(true, 2029) == Task::wait && !jitter.due);
+    REQUIRE(jitter.sample({}, 3000) == Task::wait && jitter.due == 8000);
+    REQUIRE(jitter.sample(false, 4500) == Task::wait);
+    REQUIRE(jitter.sample({}, 6000) == Task::wait && jitter.due == 8000);
+    REQUIRE(jitter.sample(false, 7999) == Task::wait);
+    REQUIRE(jitter.sample(false, 8000) == Task::release && jitter.reason == Release::unknownGrace);
+    REQUIRE(jitter.sample(true, 8000) == Task::wait && !jitter.uncertainUntil);
+    REQUIRE(jitter.sample(false, 8100) == Task::wait);
+    REQUIRE(jitter.sample(false, 10100) == Task::release && jitter.reason == Release::idle);
+    REQUIRE(timing("control_ack", 10, 313) == "stage=control_ack elapsed_ms=303");
+    REQUIRE(timing("first_packet", 10, 9) == "stage=first_packet elapsed_ms=0");
     DWORD other = GetCurrentProcessId() + 1;
     REQUIRE(application(true,S_FALSE,other));
     REQUIRE(!application(false,S_FALSE,other));
@@ -184,6 +207,14 @@ static void ownership() {
     REQUIRE((roots(rows) == vector<DWORD>{1,3,5}));
 }
 static void adb() {
+    Options missing;
+    missing.adb = true;
+    missing.path = L".\\missing-offline-adb.exe";
+    missing.serial = L"fixture";
+    Control ctl(missing);
+    bool rejected = false;
+    try { ctl.send(On); } catch (const std::exception&) { rejected = true; }
+    REQUIRE(rejected && !ctl.pending && ctl.release());
     REQUIRE(adbSuccess("Broadcast completed: result=0\r\n"));
     REQUIRE(adbSuccess("Broadcasting: ...\nBroadcast completed: result=0, data=ok"));
     REQUIRE(!adbSuccess("Broadcast completed: result=-1\n"));
@@ -223,21 +254,26 @@ static void adb() {
 struct FakeSink final : Sink {
     Handle wake{CreateWaitableTimerW(nullptr, FALSE, nullptr)};
     unsigned rendered = 0;
-    bool audible = false;
+    bool audible = false, started = false, blocked = false, failStart = false;
     HANDLE ready() const override { return wake.get(); }
-    void start() override {
+    void start(Buffer& buffer) override {
+        if (buffer.available() < 3 * frames) throw std::runtime_error("early render");
+        if (failStart) throw std::runtime_error("start failure");
+        started = true;
         LARGE_INTEGER due{};
         due.QuadPart = -100000;
         if (!SetWaitableTimer(wake.get(), &due, 10, nullptr, nullptr, FALSE)) fail("timer", GetLastError());
     }
-    void write(Buffer& buffer) override {
+    bool write(Buffer& buffer) override {
+        if (blocked) return false;
         short data[160]{};
         buffer.render(data, 160);
         audible |= data[159] != 0;
         ++rendered;
+        return true;
     }
 };
-enum class Scenario { normal, cancel, eof, partial };
+enum class Scenario { normal, cancel, eof, partial, blocked, failStart };
 static void loopback(Scenario mode) {
     Socket listener(socket(AF_INET, SOCK_STREAM, 0)), client(socket(AF_INET, SOCK_STREAM, 0));
     sockaddr_in addr{};
@@ -267,10 +303,14 @@ static void loopback(Scenario mode) {
         WaitForSingleObject(exit.get(), 6500);
     });
     FakeSink sink;
+    sink.blocked = mode == Scenario::blocked;
+    sink.failStart = mode == Scenario::failStart;
+    StreamProgress progress;
     string error;
     Tick start = now();
     AudioStats stats;
-    try { stats = stream(client.fd, raw, len, sink, stop.get(), mode == Scenario::normal ? 250 : 6000); }
+    try { stats = stream(client.fd, raw, len, sink, stop.get(), mode == Scenario::normal ? 250 : 6000,
+                         nullptr, &progress); }
     catch (const std::exception& e) { error = e.what(); }
     SetEvent(exit.get());
     responder.join();
@@ -278,9 +318,13 @@ static void loopback(Scenario mode) {
     if (mode == Scenario::normal) {
         REQUIRE(error.empty() && stats.packets == 3 && stats.peak == 32767);
         REQUIRE(sink.audible && sink.rendered > 3);
+        REQUIRE(start <= progress.connected && progress.connected <= progress.packet &&
+                progress.packet == stats.first && progress.packet <= progress.rendering);
     } else if (mode == Scenario::cancel) REQUIRE(error.empty() && now() - start < 2000);
     else if (mode == Scenario::eof) REQUIRE(!error.empty() && now() - start < 2000);
-    else REQUIRE(error.find("完整音频包") != string::npos && now() - start >= 4900);
+    else if (mode == Scenario::blocked) REQUIRE(error.find("输出超时") != string::npos && now() - start >= 2900);
+    else if (mode == Scenario::failStart) REQUIRE(error == "start failure" && !progress.rendering && progress.packet);
+    else REQUIRE(error.find("完整音频包") != string::npos && now() - start >= 4900 && !sink.started && !progress.packet);
 }
 
 static void interfaces() {
@@ -293,7 +337,7 @@ static void interfaces() {
         if (i == 10) GetProcessHandleCount(GetCurrentProcess(), &before);
         if (i % 5 == 0) m.invalidate();
         m.busy();
-        auto sink = renderer(id); // Initialize shared mode, never Start or write samples
+        auto sink = renderer(id); // Construction is lazy. No render client or stream is opened.
         Socket bt(socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM));
         auto ready = event();
         REQUIRE(!WSAEventSelect(bt.fd, ready.get(), FD_CONNECT | FD_READ | FD_WRITE | FD_CLOSE));
@@ -338,9 +382,11 @@ int wmain(int argc, wchar_t** argv) {
         arguments();
         audio();
         switching();
+        sessionTests();
         ownership();
         adb();
-        for (auto s : {Scenario::normal, Scenario::cancel, Scenario::eof, Scenario::partial}) loopback(s);
+        for (auto s : {Scenario::normal, Scenario::cancel, Scenario::eof, Scenario::partial,
+                       Scenario::blocked, Scenario::failStart}) loopback(s);
         output("native offline passed, assertions=" + to_string(passed));
         return 0;
     } catch (const std::exception& e) { output(e.what(), true); return 1; }

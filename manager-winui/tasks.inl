@@ -1,8 +1,9 @@
 void Desk::guard(Action const& fn) noexcept {
     try{fn();}catch(...){try{status(errorText(),true);}catch(...){}}
 }
-void Desk::post(Action fn){
-    queue.TryEnqueue([this,fn=std::move(fn)]{if(!closing)guard(fn);});
+void Desk::post(Action fn) noexcept {
+    try{queue.TryEnqueue([this,fn=std::move(fn)]{if(!closing)guard(fn);});}
+    catch(...){/* The dispatcher can be shutting down while a cancelled probe finishes. */}
 }
 void Desk::status(S text,bool error,bool record){
     if(text.empty())return;
@@ -47,9 +48,32 @@ void Desk::dialog(S heading,S detail){
     dialog.Closed([this](auto&&,auto&&){confirming=false;});
     try{dialog.ShowAsync();}catch(...){confirming=false;throw;}
 }
+void Desk::serviceButtons(){
+    if(!startService)return;
+    bool allow=!busy&&!options.offline;
+    startService.IsEnabled(allow&&canStart&&options.targetReady);
+    stopService.IsEnabled(allow&&canStop);
+    restartService.IsEnabled(allow&&canStop&&options.targetReady);
+    copyReport.IsEnabled(allow&&!diagnostic.empty());
+}
+void Desk::copyDiagnostic(){
+    require(!diagnostic.empty(),L"请先检查服务");
+    S text=diagnostic+L"\nWindows 录音    "+(occupancy.empty()?L"未知":occupancy);
+    size_t bytes=(text.size()+1)*sizeof(wchar_t);
+    struct Block {HGLOBAL h; ~Block(){if(h)GlobalFree(h);}} block{GlobalAlloc(GMEM_MOVEABLE,bytes)};
+    require(block.h!=nullptr,L"无法分配剪贴板内存");
+    auto dest=GlobalLock(block.h);require(dest!=nullptr,L"无法写入诊断");
+    memcpy(dest,text.c_str(),bytes);GlobalUnlock(block.h);
+    require(OpenClipboard(hwnd),L"剪贴板正忙，请稍后重试");
+    struct Close {~Close(){CloseClipboard();}} close;
+    require(EmptyClipboard()&&SetClipboardData(CF_UNICODETEXT,block.h),L"复制失败，请重试");
+    block.h=nullptr;
+    status(L"已复制服务与录音状态，已排除地址、进程标识、路径和日志原文");
+}
 void Desk::lock(bool on){
     busy=on;
-    for(auto& b:locked)b.IsEnabled(!on);
+    for(auto& b:locked)b.IsEnabled(!on&&(!options.offline||options.smoke));
+    serviceButtons();
     if(login){
         login.IsEnabled(!on&&prefsKnown);trayClose.IsEnabled(!on&&prefsKnown);minimize.IsEnabled(!on&&prefsKnown&&prefs.enabled);
         bridgeStart.IsEnabled(!on&&linkKnown);
@@ -147,6 +171,16 @@ void Desk::poll(Probe probe){
 void Desk::onProbe(Probe probe,Fields const& result){
     bool failed=result.contains(L"error");
     S reason=failed?result.at(L"error"):L"";
+    if(probe==Probe::Bridge){
+        canStart=!failed&&result.at(L"canStart")==L"1";
+        canStop=!failed&&result.at(L"canStop")==L"1";
+        diagnostic=failed?L"":result.at(L"diagnostic");
+        serviceButtons();
+    }
+    if(probe==Probe::Sound){
+        occupancy=failed?L"未知":result.at(L"busy");
+        if(occupancy!=L"占用中"&&occupancy!=L"空闲")occupancy=L"未知";
+    }
     if(probe==Probe::Preferences){
         prefsKnown=!failed;
         if(failed)status(L"无法读取启动设置 · "+reason,true);
@@ -164,11 +198,14 @@ void Desk::onProbe(Probe probe,Fields const& result){
         if(probe==Probe::Network)
             candidate=result.at(L"peer")==L"无应答"?ControlTarget{}:ControlTarget{result.at(L"peer"),cfg.port};
         apply(result);
+        if(probe==Probe::Sound)set(L"defaultHint",captureHint(result.at(L"default")));
     }else switch(probe){
-    case Probe::Bridge: set(L"bridge",L"不可用");set(L"bridgeSource",L"未知");set(L"bridgeNote",reason);break;
-    case Probe::Network: set(L"udp",L"不可用");set(L"peer",reason);break;
+    case Probe::Bridge:
+        set(L"bridge",L"不可用");set(L"bridgeSource",L"未知");set(L"bridgeNote",reason);
+        set(L"monitor",L"监听未确认");set(L"bridgeError",L"未知");break;
+    case Probe::Network: candidate={};set(L"udp",L"不可用");set(L"peer",reason);break;
     case Probe::Sound:
-        set(L"default",reason);for(auto k:{L"busy",L"cable",L"bluetooth"})set(k,L"未知");
+        set(L"default",reason);for(auto k:{L"busy",L"cable",L"bluetooth",L"captureOwner",L"defaultHint"})set(k,L"未知");
         break;
     case Probe::Device:
         for(auto k:{L"model",L"held",L"wake",L"overlay",L"micService",L"record",L"micVersion",L"coreVersion",L"settingsVersion"})set(k,L"未知");
@@ -205,6 +242,9 @@ void Desk::refresh(bool force){
     if(force)invalidate();
     if(!options.offline&&visible()){
         if(force){
+            if(active==Page::Audio){
+                canStart=canStop=false;diagnostic.clear();occupancy.clear();serviceButtons();
+            }
             if(active==Page::Settings){
                 linkKnown=false;bridgeStart.IsEnabled(false);prefsKnown=false;refreshPrefs();
                 clockLabel.Text(L"本机配置");
@@ -221,8 +261,9 @@ void Desk::refresh(bool force){
 }
 void Desk::logs(bool errors){
     S heading=errors?L"最近错误":L"桥接日志 · 最近 100 行";
-    act(L"读取"+heading,[errors](auto&){
-        return Fields{{L"log",tail(bridgeDir()/(errors?L"last-error.txt":L"lx04-mic.log"),errors?20:100)}};
+    act(L"读取"+heading,[errors](auto& ctx){
+        auto file=checked(bridgeLogs(ctx.cfg),errors?L"last-error.txt":L"lx04-mic.log");
+        return Fields{{L"log",tail(file,errors?20:100)}};
     },[this,heading](auto& data){
         if(active==Page::Audio&&visible())dialog(heading,data.at(L"log").empty()?L"暂无记录":data.at(L"log"));
     },TaskMode::PageRead,true);
@@ -232,6 +273,9 @@ void Desk::bridge(Service op){
     auto name=actions.at(int(op));
     auto run=[this,op,name]{
         jobs[int(Probe::Bridge)].next=0;
+        if(op==Service::Start||op==Service::Restart||op==Service::Stop||op==Service::Deploy){
+            canStart=canStop=false;diagnostic.clear();serviceButtons();
+        }
         if(op==Service::Link||op==Service::Unlink||op==Service::Deploy)jobs[int(Probe::Login)].next=0;
         act(name,[op](auto& c){return service(c,op);},[this,name,op](auto& data){
             if(data.contains(L"linked")){
@@ -243,7 +287,8 @@ void Desk::bridge(Service op){
             status(name+L" · "+data.at(L"bridge")+L" · "+data.at(L"bridgeNote"),!expected);
             if(visible()&&interval(active,Probe::Bridge))onProbe(Probe::Bridge,data);
             if(op==Service::Check&&visible())dialog(L"桥接服务检查",data.at(L"bridge")+L" · "+data.at(L"bridgeNote")+L"\n\n"+data.at(L"bridgeInfo"));
-        },op==Service::Check&&visible()?TaskMode::PageRead:TaskMode::Protected,op==Service::Check||op==Service::Unlink);
+        },op==Service::Check&&visible()?TaskMode::PageRead:TaskMode::Protected,
+          op==Service::Check||op==Service::Unlink||op==Service::Stop);
     };
     if(op==Service::Check){run();return;}
     S detail=L"将停止当前会话中的桥接服务，可能中断录音。其他路径的进程需手动核对。";
@@ -284,6 +329,8 @@ void Desk::simulate(bool full){
         S(full||audio?L"测试会将音箱麦克风音频输出到 CABLE Input。":L"本次只发送 MIC_ON 和 MIC_OFF。"),
         [=,this]{
             for(int i=0;i<user;i++)jobs[i].next=0;
+            // audioJob may stop the daemon even if testing fails or is cancelled.
+            canStart=canStop=false;diagnostic.clear();occupancy.clear();serviceButtons();
             act(caption,[=](auto& c){return Fields{{L"result",audioJob(c,secondsValue,audio,full)}};});
         });
 }

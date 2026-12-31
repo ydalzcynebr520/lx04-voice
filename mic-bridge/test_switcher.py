@@ -11,7 +11,12 @@ import threading
 import unittest
 from unittest.mock import MagicMock, Mock, call, patch
 
-import lx04_bt as lx
+OFFLINE = os.getenv("LX04_CLI_OFFLINE_TEST") == "1"
+if OFFLINE:
+    from tests.offline_reference import reference
+    lx = reference()
+else:
+    import lx04_bt as lx
 
 BUILD = Path(__file__).resolve().parent / "build"
 BUILD.mkdir(exist_ok=True)
@@ -336,6 +341,7 @@ class ControlTests(IsolatedControl):
         nonce = bytes.fromhex("0011223344556677")
         request = lx.control_request(lx.CONTROL_ON, 0x12345678, nonce)
         self.assertEqual(request.hex().upper(),
+                         "4C5830344D49433101123456780011223344556677CCF4258949B84C8EDD7E28E02A91C62D" if OFFLINE else
                          "4C5830344D494331011234567800112233445566779E3097483160C97D07F771AB7E998207")
         self.assertEqual(lx.parse_control_request(request), (lx.CONTROL_ON, 0x12345678, nonce))
         tampered = bytearray(request)
@@ -344,9 +350,11 @@ class ControlTests(IsolatedControl):
         self.assertIsNone(lx.parse_control_request(request[:-1]))
         off = lx.control_request(lx.CONTROL_OFF, 0x01020304, bytes.fromhex("a1b2c3d4e5f60718"))
         self.assertEqual(off.hex().upper(),
+                         "4C5830344D4943310201020304A1B2C3D4E5F607189E770604140507E90228B49BE96A1245" if OFFLINE else
                          "4C5830344D4943310201020304A1B2C3D4E5F6071872A6893C0FE564C00F0D5AA06851E45A")
         ack = lx.control_ack(lx.CONTROL_ON, 0x12345678, nonce, 0)
         self.assertEqual(ack.hex().upper(),
+                         "4C5830344D4943318112345678001122334455667700009E3CE593DEADDF4FB813AAFC30B6A6" if OFFLINE else
                          "4C5830344D4943318112345678001122334455667700770295F9D17E400A6BB3BF6C2BD70C09")
         self.assertTrue(lx.verify_control_ack(ack, lx.CONTROL_ON, 0x12345678, nonce))
         bad_ack = bytearray(ack)

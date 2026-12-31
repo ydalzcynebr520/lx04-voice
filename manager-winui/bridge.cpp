@@ -39,6 +39,38 @@ Path Config::bridge() const {
     auto file=installedFile();
     return fs::is_regular_file(file)?file:artifactFile(*this);
 }
+Path bridgeLogs(Config const& cfg){
+    auto preferred=cfg.bridge();
+    return fs::is_regular_file(preferred)?preferred.parent_path():bridgeDir();
+}
+// Diagnostics are composed only from known status labels. Never copy a free-form
+// log line, process path, address, command line, PID or shortcut to the clipboard.
+static S recentError(Config const& cfg){
+    try{
+        auto file=checked(bridgeLogs(cfg),L"last-error.txt");
+        if(!fs::exists(file))return L"暂无记录";
+        auto line=tail(file,1);
+        if(line.empty())return L"暂无记录";
+        if(line.starts_with(L"尚无可读文件"))return L"错误记录不可读";
+        if(line.find(L"暂缓 MIC_ON")!=S::npos)return L"检测到旧桥接，已暂缓开启";
+        for(auto const& [word,label]:std::initializer_list<std::pair<const wchar_t*,const wchar_t*>>{
+            {L"MIC_OFF",L"释放未确认，请核实音箱占用"},
+            {L"MIC_ON",L"开启未确认，请检查控制链路"},
+            {L"PING",L"发现失败，请核对网络和端口"},
+            {L"WASAPI",L"渲染失败，请检查 VB-CABLE"},
+            {L"CABLE",L"虚拟音频端点异常"},
+            {L"RFCOMM",L"蓝牙连接失败"},
+            {L"蓝牙",L"蓝牙链路异常"},
+            {L"Capture session",L"录音监视器异常"},
+            {L"Capture endpoint",L"录音监视器异常"},
+            {L"GetSession",L"录音监视器异常"},
+            {L"录音",L"录音监视器异常"},
+            {L"Audio",L"Windows 音频异常"},
+            {L"adb",L"ADB 调用失败"}})
+            if(line.find(word)!=S::npos)return label;
+        return L"有历史错误，请查看最近错误";
+    }catch(...){return L"错误记录不可读";}
+}
 static S image(HANDLE process){
     wchar_t buf[32768]; DWORD length=32768;
     return process && QueryFullProcessImageNameW(process,0,buf,&length)? S(buf,length):S();
@@ -212,7 +244,8 @@ static int destination(S const& command){
     if(command.empty())return 0;
     int count=0;auto args=CommandLineToArgvW(command.c_str(),&count);
     if(!args)return 0;
-    V words(args+1,args+count);LocalFree(args);
+    std::unique_ptr<LPWSTR,decltype(&LocalFree)> freeArgs(args,LocalFree);
+    V words(args+1,args+count);
     int port=38888;
     try{
         for(size_t i=0;i<words.size();++i){
@@ -220,6 +253,7 @@ static int destination(S const& command){
             if(flag==L"--port")port=integer(words.at(++i),1,65535);
             else if(flag.starts_with(L"--port="))port=integer(flag.substr(7),1,65535);
             else if(flag==L"--check" || flag==L"--check-local" || flag==L"--simulate-busy" ||
+                    flag.starts_with(L"--simulate-busy=") || flag.starts_with(L"--mic=") ||
                     flag==L"--mic" || flag==L"--ping" || flag==L"--status" || flag==L"--stop")return 0;
             else if(flag==L"--transport=adb" || (flag==L"--transport"&&words.at(++i)==L"adb"))return -1;
         }
@@ -264,9 +298,11 @@ struct Runtime {
             L"\n原生停止事件    "+(signal?L"存在":L"无")+L"    目标端口    "+to_wstring(desired)+L"    运行参数    "+actual;
     }
 };
-static Runtime inspect(Snapshot const& snap,int expected){
+static Runtime inspect(Snapshot const& snap,int expected,bool explain=false){
     Runtime r;
     r.owner=mutexExists(ownerName);r.daemon=mutexExists(daemonName);
+    // requireFree() also rejects an already signaled event held past process exit.
+    if(snap.roots.empty()){r.signal=eventExists();return r;}
     Handle signal{OpenEventW(SYNCHRONIZE,FALSE,stopName)};
     r.signal=signal&&WaitForSingleObject(signal.get(),0)==WAIT_TIMEOUT;
     signal.close();
@@ -276,8 +312,8 @@ static Runtime inspect(Snapshot const& snap,int expected){
         auto ready=S(stopName)+L".Ready."+to_wstring(pid)+L".";
         if(!r.native)r.port=38888;
         else if(mutexExists(ready+to_wstring(expected))){r.port=expected;r.advertised=true;}
-        else if(mutexExists(ready+L"adb"))r.port=-1;
-        else{
+        else if(mutexExists(ready+L"adb")){r.port=-1;r.advertised=true;}
+        else if(explain){
             // The command line can explain a mismatch. Only the bridge can advertise a working monitor.
             r.port=runningPort(pid);
             if(r.port>0)r.advertised=mutexExists(ready+to_wstring(r.port));
@@ -295,7 +331,8 @@ void bridgeTests(){
     require(!native.ready(39000)&&!legacy.ready(38888),L"误判守护进程");
     require(destination(L"mic.exe")==38888 && destination(L"\"D:\\mic test\\mic.exe\" --port 39999")==39999 &&
             destination(L"mic.exe --port=90")==90 && destination(L"mic.exe --port 65536")==0 &&
-            destination(L"mic.exe --simulate-busy 5")==0 && destination(L"mic.exe --transport adb")==-1,L"运行参数检测失败");
+            destination(L"mic.exe --simulate-busy 5")==0 && destination(L"mic.exe --transport adb")==-1 &&
+            destination(L"mic.exe --mic=on")==0 && destination(L"mic.exe --simulate-busy=5")==0,L"运行参数检测失败");
 }
 void stopBridge(Context const& ctx){
     auto before=scan();
@@ -303,7 +340,7 @@ void stopBridge(Context const& ctx){
     // Hold each exact process object across classification and termination. Never chase a respawn.
     std::map<DWORD,Handle> legacy;
     Handle daemon;
-    Path nativePath;
+    Handle stopEvent;
     DWORD ownSession=0;check(ProcessIdToSessionId(GetCurrentProcessId(),&ownSession));
     for(auto const& [pid,row]:before.processes){
         Handle h{OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid)};
@@ -319,7 +356,10 @@ void stopBridge(Context const& ctx){
         if(nativePid(pid)||nativeBridge(path)){
             require(!daemon && nativePid(pid)&&eventExists()&&nativeBridge(path),
                     L"检测到原生临时任务或正在退出的桥接，未强制结束");
-            daemon=std::move(h);nativePath=path;
+            stopEvent.attach(OpenEventW(EVENT_MODIFY_STATE|SYNCHRONIZE,FALSE,stopName));
+            require(stopEvent && WaitForSingleObject(h.get(),0)==WAIT_TIMEOUT && nativePid(pid),
+                    L"原生服务已变化，请重新检查");
+            daemon=std::move(h);
         }else{
 #ifndef LX04_MANAGER_FIXTURE
             // A filename alone cannot establish that it is the legacy PyInstaller release.
@@ -335,8 +375,11 @@ void stopBridge(Context const& ctx){
     ctx.test();
     if(daemon){
         ctx.progress(L"正在请求原生桥接释放音频并退出");
-        auto result=run(Context{ctx.cfg},nativePath,{L"--stop"},5000);
-        require(!result.code,L"原生桥接拒绝 --stop，未强制结束");
+        // Hold the exact event across validation. A delayed --stop process could
+        // otherwise signal a newly started service after the old process exits.
+        require(WaitForSingleObject(daemon.get(),0)==WAIT_TIMEOUT && SetEvent(stopEvent.get()),
+                L"原生桥接停止事件不可用，未强制结束");
+        stopEvent.close();
         require(WaitForSingleObject(daemon.get(),15000)==WAIT_OBJECT_0,L"等待原生桥接退出超时，未强制结束");
         DWORD code=0;check(GetExitCodeProcess(daemon.get(),&code));
         require(!code,L"原生桥接异常退出，请检查 MIC_OFF 和最近错误");
@@ -444,7 +487,7 @@ static void deploy(Context const& ctx){
     bool had=fs::is_regular_file(installed);
     require(had||!fs::exists(installed),L"安装目标类型异常");
     bool replace=!had||digest(installed)!=sha;
-    auto old=inspect(before,ctx.cfg.port);
+    auto old=inspect(before,ctx.cfg.port,true);
     if(!replace&&before.healthy(installed)&&old.ready(ctx.cfg.port)){
         if(!original.empty())ensureLink(ctx.cfg,original);
         cleanStages();
@@ -555,19 +598,30 @@ Fields service(Context const& ctx,Service op){
     ctx.test();
     auto snap=scan();
     Path preferred=ctx.cfg.bridge();
-    auto runtime=inspect(snap,ctx.cfg.port);
+    auto runtime=inspect(snap,ctx.cfg.port,op==Service::Check);
     bool live=!snap.roots.empty();
     S state;
     if(!live)state=(runtime.owner||runtime.daemon||runtime.signal)?L"互斥量占用":fs::is_regular_file(preferred)?L"已停止":L"未部署";
     else if(snap.roots.size()>1)state=L"重复实例";
     else if(!snap.healthy(preferred))state=L"路径异常";
-    else if(!runtime.port)state=L"端口未知";
+    else if(!runtime.port)state=runtime.native&&!runtime.advertised?L"未就绪":L"端口未知";
     else if(runtime.port!=ctx.cfg.port)state=runtime.port<0?L"ADB 模式":L"端口不符";
     else if(runtime.native&&!runtime.advertised)state=L"未就绪";
     else state=runtime.ready(ctx.cfg.port)?L"运行中":L"守护异常";
     S note=to_wstring(snap.roots.size())+L" 个实例  ·  "+to_wstring(snap.processes.size())+L" 个进程";
     S source=!fs::is_regular_file(preferred)?L"未找到程序":preferred==installedFile()?L"安装版":L"源码版";
-    Fields result{{L"bridge",state},{L"bridgeNote",note},{L"bridgeSource",source}};
+    bool ours=snap.healthy(preferred);
+    bool listening=ours&&runtime.native&&runtime.advertised&&runtime.ready(runtime.port);
+    bool stoppable=ours&&(runtime.native?runtime.signal&&runtime.owner&&runtime.daemon:runtime.ready(38888));
+    bool available=!live&&!runtime.owner&&!runtime.daemon&&!runtime.signal&&fs::is_regular_file(preferred);
+    S monitor=listening?L"正在监听 CABLE Output":!live?L"未监听":
+        !ours?L"实例或路径异常，无法确认":!runtime.native?L"旧版未报告监听状态":L"监听未确认，请检查服务";
+    auto recent=recentError(ctx.cfg);
+    S diagnostic=L"桥接服务    "+state+L" · "+source+L"\n"+note+L"\n监听    "+monitor+
+        L"\n目标端口    "+to_wstring(ctx.cfg.port)+L"\n最近错误    "+recent;
+    Fields result{{L"bridge",state},{L"bridgeNote",note},{L"bridgeSource",source},
+        {L"monitor",monitor},{L"bridgeError",recent},{L"diagnostic",diagnostic},
+        {L"canStart",available?L"1":L"0"},{L"canStop",stoppable?L"1":L"0"}};
     if(op!=Service::Check)return result;
     ctx.test();
     auto installed=installedFile(),artifact=artifactFile(ctx.cfg);

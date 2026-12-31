@@ -127,7 +127,7 @@ function Get-LXLaunch($Process) {
             $rest = $rest.Substring($Matches[0].Length)
             continue
         }
-        if ($rest -cnotmatch '^--(transport|port|adb|serial|peer|poll|retry|debounce)(?:=|\s+)("[^"]+"|[^\s"]+)(?:\s+|$)') {
+        if ($rest -cnotmatch '^--(transport|port|adb|serial|peer|poll|retry|debounce|linger)(?:=|\s+)("[^"]+"|[^\s"]+)(?:\s+|$)') {
             throw '无法完整还原启动参数，已保留原实例。'
         }
         $rest = $rest.Substring($Matches[0].Length)

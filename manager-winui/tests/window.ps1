@@ -1,7 +1,8 @@
 ﻿# Windows PowerShell, interactive Explorer session. Offline startup suppresses polling and writes.
 $ErrorActionPreference = 'Stop'
-$exe = [IO.Path]::GetFullPath("$PSScriptRoot\..\pc\artifacts\LX04Manager\LX04Manager.exe")
-$work = [IO.Path]::GetFullPath("$PSScriptRoot\..\build")
+$work = [IO.Path]::GetFullPath("$PSScriptRoot\..\build\test")
+$exe = Join-Path $work 'pc\artifacts\LX04Manager\LX04Manager.exe'
+if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Run build.ps1 -Test first' }
 $env:TMP = $env:TEMP = $work
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
@@ -59,7 +60,7 @@ function Test-ManagerPages([int] $Width,[int] $Height) {
     if (![ManagerWindowTest]::Resize($window,$Width,$Height)) { throw 'Window resize failed' }
     $pages = [ordered]@{
         '总览' = '管理麦克风','管理设备','管理大爱AI'
-        '麦克风与服务' = '检查服务','启动服务','停止服务','重启服务','更新部署','查看日志','最近错误','打开日志目录','完整自检'
+        '麦克风与服务' = '检查服务','启动服务','停止服务','重启服务','更新部署','查看日志','最近错误','打开日志目录','复制脱敏诊断','完整自检'
         '设备与权限' = '授权悬浮窗','安装 / 更新 APK','检查 5555 防火墙','截取屏幕'
         '大爱AI' = '读取配置','发送模拟语音','原厂 TTS 播报','停止播报','清空记忆','安装 / 更新核心','安装 / 更新设置页'
         '设置' = '打开数据目录','关闭时收至托盘','桥接服务登录自启动','管理中心登录自启动','项目目录','APK 目录','使用说明','退出管理中心'
@@ -71,6 +72,9 @@ function Test-ManagerPages([int] $Width,[int] $Height) {
         foreach ($label in $pages[$name]) {
             $control = Get-ManagerElement $label
             if (!$control) { throw "Missing $name control $label" }
+            if ($label -in '启动服务','停止服务','重启服务','复制脱敏诊断' -and $control.Current.IsEnabled) {
+                throw "Offline action enabled: $label"
+            }
             $rect = $control.Current.BoundingRectangle
             if (!$rect.IsEmpty -and ($rect.Left -lt $bounds.Left -or $rect.Right -gt $bounds.Right)) {
                 throw "Horizontal overflow $name $label at $Width"

@@ -101,10 +101,12 @@ enum class Service { Check, Start, Stop, Restart, Deploy, Link, Unlink, Status }
 Snapshot scan();
 Fields bridgeLogin(Config const&);
 Fields service(Context const&,Service action);
+Path bridgeLogs(Config const&);
 Handle bridgeUpdate();
 void stopBridge(Context const&);
 void bridgeTests();
 Fields endpoints();
+S captureHint(S const& defaultName);
 void checkControlPort(int port);
 struct ControlTarget { S address; int port=0; };
 Fields udp(Context const&,int action,ControlTarget const& confirmed={});

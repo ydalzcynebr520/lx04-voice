@@ -1,8 +1,9 @@
 #include "bridge.hpp"
 #include <shellapi.h>
+#include <thread>
 
 namespace lx {
-static HANDLE quit;
+static std::atomic<HANDLE> quit;
 static bool resumed = false;
 static BOOL WINAPI interrupt(DWORD) {
     SetEvent(quit);
@@ -34,27 +35,50 @@ struct Window {
     }
     ~Window() { DestroyWindow(window); }
 };
-enum class Wake { stop, audio, changed, power, timeout };
-static Wake waitFor(HANDLE stop, HANDLE changed, Session* session, Tick deadline) {
-    HANDLE handles[] = {stop, changed, nullptr};
-    DWORD n = changed ? 2 : 1;
-    if (session) handles[n++] = session->thread();
+enum class Wake { stop, worker, changed, power, timeout };
+static Wake waitFor(HANDLE stop, HANDLE changed, HANDLE worker, Tick deadline, HANDLE progress = nullptr) {
+    HANDLE handles[] = {stop, nullptr, nullptr, nullptr};
+    DWORD n = 1;
+    if (worker) handles[n++] = worker;
+    if (progress) handles[n++] = progress;
+    if (changed) handles[n++] = changed;
     for (;;) {
         DWORD result = MsgWaitForMultipleObjectsEx(n, handles, remaining(deadline), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (result == WAIT_FAILED) fail("等待桥接事件", GetLastError());
         if (result == WAIT_OBJECT_0) return Wake::stop;
         if (result == WAIT_TIMEOUT) return Wake::timeout;
         if (result != WAIT_OBJECT_0 + n)
-            return changed && result == WAIT_OBJECT_0 + 1 ? Wake::changed : Wake::audio;
+            return worker && result == WAIT_OBJECT_0 + 1 ? Wake::worker : Wake::changed;
         // Ordinary window traffic must neither trigger an audio scan nor extend a deadline.
         MSG message;
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+        for (int i = 0; i < 64 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++i) {
             if (message.message == WM_QUIT) SetEvent(stop);
             DispatchMessageW(&message);
         }
         if (resumed) return Wake::power;
         if (now() >= deadline) return Wake::timeout;
     }
+}
+
+// Only one thread accesses Control at a time. Join before inspecting pending, dispatching
+// another action or compensating an ambiguous ON. Keep pumping power/close messages.
+template<class Work>
+static bool activateStep(HANDLE stop, Work work) {
+    if (resumed || signaled(stop)) return false;
+    auto cancel = event();
+    std::exception_ptr error;
+    std::jthread worker([&] {
+        try { work(cancel.get()); }
+        catch (...) { error = std::current_exception(); }
+    });
+    try {
+        if (waitFor(stop, nullptr, worker.native_handle(), UINT64_MAX) != Wake::worker)
+            SetEvent(cancel.get());
+    } catch (...) { SetEvent(cancel.get()); throw; }
+    worker.join();
+    if (resumed || signaled(stop)) return false;
+    if (error) std::rethrow_exception(error);
+    return true;
 }
 
 static string boolean(bool b) { return b ? "true" : "false"; }
@@ -84,16 +108,27 @@ static void status(Monitor& monitor) {
 struct Operation {
     Control& control;
     std::unique_ptr<Session> session;
-    bool attempted = false;
+    Tick detect = 0;
     explicit Operation(Control& c) : control(c) {}
-    bool release() {
-        attempted = true;
+    bool release(Release reason) {
+        released = true;
+        bool sent = control.pending;
         if (session) session->requestStop();
         bool off = control.release();
+        if (session) {
+            session->stop();
+            session->progress.report(detect);
+        }
         session.reset();
+        if (sent) log(string("mic_off (") + reasonName(reason) + (off ? ") " : ") pending ")
+                      + timing("release", detect, now()) + " off_ack=" + boolean(off));
         return off;
     }
-    ~Operation() { if (!attempted && (session || control.pending)) release(); }
+    ~Operation() {
+        if (session) session->requestStop();
+        if (session || (control.pending && !released)) control.release();
+    }
+    bool released = false;
 };
 
 static void hardware(Control& control, HANDLE stop) {
@@ -101,16 +136,17 @@ static void hardware(Control& control, HANDLE stop) {
     local(monitor);
     Devices devices{cable(), speaker()};
     Operation op(control);
-    Tick started = now();
-    control.send(On, stop);
+    Tick started = op.detect = now();
+    if (!activateStep(stop, [&](HANDLE cancel) { control.send(On, cancel); })) throw std::runtime_error("自检取消");
+    log(timing("control_ack", started, now()));
     if (signaled(stop)) throw std::runtime_error("自检取消");
     op.session = std::make_unique<Session>(devices, 15000);
-    auto wake = waitFor(stop, nullptr, op.session.get(), started + 35000);
+    auto wake = waitFor(stop, nullptr, op.session->thread(), started + 35000);
     if (wake == Wake::stop) throw std::runtime_error("自检取消");
-    if (wake != Wake::audio) throw std::runtime_error("自检中断或超时");
+    if (wake != Wake::worker) throw std::runtime_error("自检中断或超时");
     if (!op.session->error.empty()) throw std::runtime_error(op.session->error);
     auto stats = op.session->stats;
-    if (!op.release()) throw std::runtime_error("自检结束时 MIC_OFF 失败");
+    if (!op.release(Release::stop)) throw std::runtime_error("自检结束时 MIC_OFF 失败");
     if (stats.packets <= 50) throw std::runtime_error("采集太短");
     if (stats.peak <= 20) throw std::runtime_error("录到的是静音");
     log("OK 首包 " + to_string(stats.first - started) + " ms，包数 " + to_string(stats.packets)
@@ -129,10 +165,10 @@ static void run(const Options& o, Control& control, HANDLE stop) {
     }
     Operation op(control);
     Handle ready;
-    Switch state{o.debounce, o.retry};
+    Switch state{o.debounce, o.retry, o.linger};
     Tick nextError = 0, previous = now();
     const Tick end = previous + o.simulate;
-    const Tick limit = end + o.debounce + 15000;
+    const Tick limit = end + o.debounce + o.linger + 15000;
     log(string(simulate ? "start simulation" : "start auto mode") +
         (o.adb ? " control=adb" : " control=udp port=" + to_string(o.port)) +
         " no_audio=" + boolean(o.noAudio));
@@ -145,10 +181,11 @@ static void run(const Options& o, Control& control, HANDLE stop) {
         if (reset) {
             if (monitor) monitor->invalidate();
             ready.reset();
-            state.since.reset();
-            log("电源状态变化，重新检查录音端点");
+            state.clearTimers();
+            log("电源状态变化，重新检查 CABLE Output 录音端点");
         }
         bool lost = op.session && signaled(op.session->thread());
+        if (op.session) op.session->progress.report(op.detect);
         if (op.session && op.session->stable.load()) state.failures = 0;
         if (lost) {
             linkError = true;
@@ -174,27 +211,51 @@ static void run(const Options& o, Control& control, HANDLE stop) {
         t = now();
         auto task = state.sample(busy, t, lost || reset);
         if (task == Task::activate) {
+            op.detect = state.since.value_or(t);
+            op.released = false;
+            log(timing("detect", op.detect, t));
             try {
-                if (!legacy().empty()) throw std::runtime_error("检测到旧桥接进程，暂缓 MIC_ON");
                 Devices selected{};
-                if (!o.noAudio) selected = {cable(), speaker()};
-                control.prepare(stop);
+                if (!activateStep(stop, [&](HANDLE cancel) {
+                    if (!legacy().empty()) throw std::runtime_error("检测到旧桥接进程，暂缓 MIC_ON");
+                    if (!o.noAudio) {
+#ifndef LX04_TEST_CLI
+                        Com com;
+                        selected = {cable(), speaker()};
+#endif
+                    }
+                    control.prepare(cancel);
+                })) continue;
                 // Discovery can take longer than a short recording. Recheck before ON.
                 if ((simulate && now() >= end) || (monitor && !monitor->busy())) {
-                    state.since.reset();
+                    state.clearTimers();
                     continue;
                 }
-                op.attempted = false;
-                control.send(On, stop);
-                if (signaled(stop)) break;
-                if (!o.noAudio) op.session = std::make_unique<Session>(selected);
+                if (!activateStep(stop, [&](HANDLE cancel) { control.send(On, cancel); })) {
+                    auto reason = resumed ? Release::reset : Release::stop;
+                    state.reason = reason;
+                    bool off = op.release(reason);
+                    state.finished(now(), false, !off);
+                    continue;
+                }
+                log(timing("control_ack", op.detect, now()));
+                if (!o.noAudio) {
+#ifdef LX04_TEST_CLI
+                    if (GetFileAttributesW((env(L"LOCALAPPDATA") + L"\\fail-start").c_str()) != INVALID_FILE_ATTRIBUTES)
+                        throw std::runtime_error("fixture start failure");
+#endif
+                    op.session = std::make_unique<Session>(selected);
+                }
                 state.started(now(), o.noAudio);
+                previous = now();
                 linkError = false;
                 log("mic_on");
             } catch (const std::exception& e) {
                 if (!signaled(stop)) log(e.what(), true);
-                bool off = op.release();
+                state.reason = Release::startup;
+                bool off = op.release(state.reason);
                 state.finished(now(), true, !off);
+                previous = now();
             }
             continue;
         }
@@ -205,10 +266,17 @@ static void run(const Options& o, Control& control, HANDLE stop) {
                 state.finished(now(), true, false);
                 continue;
             }
-            bool off = op.release();
+            if (state.active && reset) state.reason = Release::reset;
+            if (state.active && !reset && !lost && monitor && signaled(monitor->changed())) {
+                // One last sample closes the event-vs-deadline race. A noisy driver
+                // cannot indefinitely veto release merely by signaling changes.
+                try { busy = monitor->busy(); }
+                catch (...) { busy.reset(); ready.reset(); }
+                if (state.sample(busy, now()) != Task::release) continue;
+            }
+            bool off = op.release(state.reason);
             state.finished(now(), lost || reset, !off);
-            log(string("mic_off (") + (lost ? "link" : reset ? "resume" : !busy ? "monitor" : "idle")
-                + (off ? ")" : ") pending"));
+            previous = now();
             continue;
         }
         Tick deadline = state.due ? state.due : UINT64_MAX;
@@ -221,10 +289,11 @@ static void run(const Options& o, Control& control, HANDLE stop) {
             if (!busy) interval = std::min<DWORD>(interval, 1000);
             deadline = std::min(deadline, t + interval);
         }
-        if (waitFor(stop, changed, op.session.get(), deadline) == Wake::stop) break;
+        if (waitFor(stop, changed, op.session ? op.session->thread() : nullptr, deadline,
+                    op.session ? op.session->progress.wake.get() : nullptr) == Wake::stop) break;
     }
     ready.reset();
-    bool off = op.attempted ? !control.pending : op.release();
+    bool off = op.released ? !control.pending : op.release(Release::stop);
     if (!off) throw std::runtime_error("关闭时 MIC_OFF 未确认");
     if (simulate) {
         log("simulation done: mic_on=" + to_string(state.ons) + " mic_off=" + to_string(state.offs));
@@ -236,7 +305,7 @@ int execute(const Options& o, HANDLE stop) {
     if (o.mode == Mode::help) {
         output("lx04-mic [--ping | --mic on|off | --check | --check-local | --simulate-busy SECONDS | "
                "--status | --stop] [--no-audio] [--transport udp|adb] [--adb PATH] [--serial SERIAL] "
-               "[--port PORT] [--peer IPv4] [--debounce 1.2] [--retry 3] [--poll 2]");
+               "[--port PORT] [--peer IPv4] [--debounce 1.2] [--linger 0] [--retry 3] [--poll 2]");
         return 0;
     }
     if (o.mode == Mode::stop) {
@@ -301,6 +370,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (!args) fail("CommandLineToArgvW", GetLastError());
         std::unique_ptr<LPWSTR, decltype(&LocalFree)> freeArgs(args, LocalFree);
         auto o = parse(count, args);
+#if defined(LX04_OFFLINE_TEST) && !defined(LX04_TEST_CLI)
+        // Installer checks this PE as data. Never run a test image as a service.
+        if (o.mode != Mode::help) return 2;
+#endif
         if (o.mode != Mode::help && o.mode != Mode::stop && o.mode != Mode::status && o.mode != Mode::off)
             requireStorage();
         // Read-only commands and cooperative stop need no network or cancellation setup.

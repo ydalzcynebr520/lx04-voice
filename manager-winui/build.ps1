@@ -15,10 +15,10 @@ if (!$VS) {
     if (!$VS) { throw 'Visual Studio C++ x64 build tools not found. Pass -VS <Visual Studio installation path>.' }
 }
 $src = $PSScriptRoot
-$work = "$src\build"
-$out = "$src\pc\artifacts\LX04Manager"
-$SuiteRoot = $src
-. "$SuiteRoot\tools\Release-Files.ps1"
+$work = if ($Test) { "$src\build\test" } else { "$src\build" }
+$SuiteRoot = if ($Test) { $work } else { $src }
+. "$src\tools\Release-Files.ps1"
+$out = Join-Path $SuiteRoot $managerDir
 Assert-LXDirectory $work -Create
 Assert-LXDirectory "$work\pri"
 Assert-LXDirectory "$work\gen"
@@ -161,18 +161,22 @@ try {
         }
     }
 
-    # Keep protocol constants in sync with the bundled protocol reference without logging the key.
-    $spec = Get-Content -Raw "$src\tools\lx04_bt.py" -Encoding UTF8
-    $match = [regex]::Match($spec,'(?m)^CONTROL_KEY = b"([^"]+)"')
-    if (!$match.Success) { throw 'Unexpected bridge protocol key definition' }
-    $bytes = [Text.Encoding]::ASCII.GetBytes($match.Groups[1].Value) -join ','
-    Write-LXSource "$work\protocol.h" ("constexpr unsigned char controlKey[] = {"+$bytes+"};")
+    # Test objects have their own directory and use public empty-input HMAC vectors.
+    if (!$Test) {
+        $spec = Get-Content -Raw "$src\tools\lx04_bt.py" -Encoding UTF8
+        $match = [regex]::Match($spec,'(?m)^CONTROL_KEY = b"([^"]+)"')
+        if (!$match.Success) { throw 'Unexpected bridge protocol key definition' }
+        $bytes = [Text.Encoding]::ASCII.GetBytes($match.Groups[1].Value) -join ','
+        Write-LXSource "$work\protocol.h" ("constexpr unsigned char controlKey[] = {"+$bytes+"};")
+    }
     $inc = @("$work","$work\gen","$vc\include","$ui\include","$interactive\include","$foundation\include") +
         @('ucrt','shared','um','winrt','cppwinrt').ForEach({ "$Kits\Include\$SDK\$_" })
     $flags = @('/nologo','/c','/std:c++20','/EHsc','/permissive-','/Zc:__cplusplus','/bigobj','/utf-8','/W3','/O2','/MD','/DNDEBUG','/DUNICODE','/D_UNICODE','/DNOMINMAX','/DWIN32_LEAN_AND_MEAN','/MP3',"/d1trimfile:$src") + $inc.ForEach({"/I$_"})
     $flags += '/WX'
     $units = @(Get-ChildItem -Path "$src\*.cpp")
-    $deps = (Get-Item "$src\*.h","$work\protocol.h",$PSCommandPath | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
+    $headers = @("$src\*.h",$PSCommandPath)
+    if ($Test) { $flags += '/DLX04_OFFLINE_TEST' } else { $headers += "$work\protocol.h" }
+    $deps = (Get-Item $headers | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
     $changed = @()
     foreach ($unit in $units) {
         $obj = "$work\$($unit.BaseName).obj"
@@ -225,7 +229,7 @@ try {
         $actual = @(Get-LXOutputTree $out | Where-Object { !$_.PSIsContainer })
         if ($actual.Count -ne $released.Count + 1) { throw 'Files outside manager manifest. Run -Rebuild.' }
         if (Compare-Object $checksums @(Get-LXReleaseChecksums $managerDir)) { throw 'Manager release mismatch' }
-        & "$src\tests\release.ps1"
+        & "$src\tests\release.ps1" -Manifest "$out\SHA256SUMS.txt"
         Write-Host "Verified $($runtime.Count) local runtime files and $($released.Count) release entries including resources.pri"
         $testObjects = @($objects | Where-Object { $_ -ne 'main.obj' })
         & $cl @flags "$src\tests\offline.cpp" "$src\tests\service_fixture.cpp" "$src\tests\legacy_fixture.cpp"
@@ -245,9 +249,10 @@ try {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$src\tests\install.ps1"
         Assert-LXTool 'isolated installer tests'
         $env:Path = $oldPath
-        $process = Start-Process -FilePath $exe -ArgumentList ('--smoke-test --smoke-log "' + $work + '\LX04Manager-smoke-test.log"') -PassThru -WindowStyle Hidden
+        $smoke = "$out\data\logs\LX04Manager-smoke-test.log"
+        $process = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru -WindowStyle Hidden
         if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'Smoke timeout' }
-        Get-Content "$work\LX04Manager-smoke-test.log" -Encoding UTF8
+        Get-Content -LiteralPath $smoke -Encoding UTF8
         if ($process.ExitCode -ne 0) { throw "Smoke failed ($($process.ExitCode))" }
     }
 } finally {

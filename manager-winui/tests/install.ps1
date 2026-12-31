@@ -1,8 +1,8 @@
 # Run in a fresh Windows PowerShell process after build.ps1 -Test.
 $ErrorActionPreference = 'Stop'
-$work = [IO.Path]::GetFullPath("$PSScriptRoot\..\build")
+$work = [IO.Path]::GetFullPath("$PSScriptRoot\..\build\test")
 $artifacts = [IO.Path]::GetFullPath("$PSScriptRoot\..\pc\artifacts")
-$env:Path = "$artifacts\LX04Manager;$env:Path"
+$env:Path = "$work\pc\artifacts\LX04Manager;$env:Path"
 $root = Join-Path $work ("Install fixture " + [guid]::NewGuid().ToString('N'))
 $env:LOCALAPPDATA = $root
 $env:TEMP = $env:TMP = $root

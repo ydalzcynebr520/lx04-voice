@@ -184,8 +184,8 @@ try {
 
     Stop-LXDaemon (Get-LXProcesses)
     foreach ($case in @(
-        @{Port='40011'; CommandArgs='--port=40011 --peer 127.0.0.1 --no-audio --debounce 600'},
-        @{Port='adb'; CommandArgs="--transport adb --serial fixture --adb ""$build\test_native.exe"" --no-audio"}
+        @{Port='40011'; CommandArgs='--port=40011 --peer 127.0.0.1 --no-audio --debounce 600 --linger=.8'},
+        @{Port='adb'; CommandArgs="--transport adb --serial fixture --adb ""$build\test_native.exe"" --no-audio --linger 5"}
     )) {
         $null = Start-LXDaemon -Path $installed @case
         $before = Get-LXProcesses

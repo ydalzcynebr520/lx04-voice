@@ -161,6 +161,11 @@ struct Desk {
     std::map<S,std::vector<TextBlock>> bindings;
     TextBlock pageName{nullptr},feedback{nullptr},clockLabel{nullptr};
     Button cancelButton{nullptr};
+    Button startService{nullptr},stopService{nullptr},restartService{nullptr},copyReport{nullptr};
+    bool canStart=false,canStop=false;
+    S diagnostic,occupancy;
+    void serviceButtons();
+    void copyDiagnostic();
     ProgressRing ring{nullptr},refreshRing{nullptr};
     bool animate=false,refreshing=false,linkKnown=false,pageRead=false;
     void fade(UIElement const& element,double from=0.6);
@@ -219,7 +224,7 @@ struct Desk {
     void guard(Action const& fn) noexcept;
     void confirm(S heading,S detail,Action fn);
     void dialog(S heading,S detail);
-    void post(Action fn);
+    void post(Action fn) noexcept;
     void addTray();
     void bubble(S const& message);
     void trayMenu();

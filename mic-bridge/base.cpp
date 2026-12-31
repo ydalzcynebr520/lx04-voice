@@ -47,8 +47,11 @@ void output(const string& line, bool error) {
 }
 
 static void writeLog(const wstring& path, const string& line, bool append) {
+    // logName serializes writers. A concurrent launch also briefly opens the
+    // log for append to verify storage before competing for the daemon lease.
     Handle file(CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, append ? OPEN_ALWAYS : CREATE_ALWAYS, 0, nullptr));
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        append ? OPEN_ALWAYS : CREATE_ALWAYS, 0, nullptr));
     if (file.get() != INVALID_HANDLE_VALUE) {
         DWORD written;
         WriteFile(file.get(), line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
@@ -207,6 +210,10 @@ Options parse(int argc, wchar_t** argv) {
             if (!o.poll) throw invalid();
         } else if (key == L"--retry") o.retry = seconds();
         else if (key == L"--debounce") o.debounce = seconds();
+        else if (key == L"--linger") {
+            o.linger = seconds();
+            if (o.linger > 5000) throw invalid();
+        }
         else if (key == L"--adb") o.path = arg();
         else if (key == L"--serial") o.serial = arg();
         else if (key == L"--peer") {
@@ -229,32 +236,62 @@ Options parse(int argc, wchar_t** argv) {
     return o;
 }
 
+const char* reasonName(Release reason) {
+    switch (reason) {
+        case Release::idle: return "idle";
+        case Release::unknownGrace: return "unknown_grace";
+        case Release::link: return "link";
+        case Release::reset: return "reset";
+        case Release::stop: return "stop";
+        case Release::startup: return "startup";
+    }
+    return "unknown";
+}
+string timing(const char* stage, Tick detect, Tick at) {
+    return string("stage=") + stage + " elapsed_ms=" + to_string(at >= detect ? at - detect : 0);
+}
+void Switch::clearTimers() {
+    since.reset();
+    unknown.reset();
+    uncertainUntil.reset();
+    due = 0;
+}
 Task Switch::sample(std::optional<bool> busy, Tick t, bool lost) {
     due = 0;
-    if (active && lost) return Task::release;
+    if (active && lost) { reason = Release::link; return Task::release; }
     if (pending) {
         if (t >= retryAt) return Task::release;
         due = retryAt;
         return Task::wait;
     }
-    if (!busy) {
+    if (!busy.has_value()) {
         since.reset();
         if (!unknown) unknown = t;
         if (active) {
-            due = *unknown + 5000;
-            if (t >= due) return Task::release;
+            // Alternating scan failures and brief idle samples must not renew the lease forever.
+            if (!uncertainUntil) uncertainUntil = t + 5000;
+            due = *uncertainUntil;
+            if (t >= due) { reason = Release::unknownGrace; return Task::release; }
         }
         return Task::wait;
     }
     unknown.reset();
     if (*busy == active) {
-        since.reset();
+        clearTimers();
         if (!active || (controlOnly && t - activated >= 10000)) failures = 0;
         return Task::wait;
     }
     if (!since) since = t;
     due = *since + debounce;
     if (!active) due = std::max(due, retryAt);
+    else {
+        due += linger;
+        reason = Release::idle;
+        if (uncertainUntil && *uncertainUntil < due) {
+            due = *uncertainUntil;
+            reason = Release::unknownGrace;
+        }
+    }
     if (t < due) return Task::wait;
     return active ? Task::release : Task::activate;
 }
@@ -262,7 +299,8 @@ void Switch::started(Tick t, bool noAudio) {
     controlOnly = noAudio;
     active = true;
     activated = t;
-    since.reset();
+    clearTimers();
+    retryAt = offDeadline = 0;
     ++ons;
 }
 void Switch::finished(Tick t, bool failed, bool offPending) {
@@ -274,8 +312,8 @@ void Switch::finished(Tick t, bool failed, bool offPending) {
     // stale OFF commands indefinitely. Android's no-peer timeout is 20 seconds.
     if (!pending && offPending) offDeadline = t + 25000;
     pending = offPending;
-    since.reset();
-    unknown.reset();
+    clearTimers();
+    if (!pending) offDeadline = 0;
     retryAt = t;
     if (failed || pending) {
         // Bound repeated orb/mivpm toggles when the radio is down.

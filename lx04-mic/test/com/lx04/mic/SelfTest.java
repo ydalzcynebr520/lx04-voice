@@ -2,6 +2,9 @@ package com.lx04.mic;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Random;
 
@@ -210,6 +213,9 @@ public class SelfTest {
     }
 
     private static void callAndRecheck() {
+        if (!MicState.deviceCallMode(1) || !MicState.deviceCallMode(2)
+                || MicState.deviceCallMode(0) || MicState.deviceCallMode(3))
+            throw new AssertionError("call mode classification");
         MicState s = new MicState();
         s.request(true);
         int gen = s.generation;
@@ -338,32 +344,71 @@ public class SelfTest {
             throw new AssertionError("edge throttling");
         for (boolean on : new boolean[]{true, false}) {
             short[] x = MicCue.samples(on);
+            byte[] file = MicCue.wav(on);
+            ByteBuffer wav = ByteBuffer.wrap(file).order(ByteOrder.LITTLE_ENDIAN);
+            if (file.length != 44 + 2 * x.length || wav.getInt(4) != file.length - 8
+                    || !"RIFF".equals(new String(file, 0, 4, StandardCharsets.US_ASCII))
+                    || !"WAVEfmt ".equals(new String(file, 8, 8, StandardCharsets.US_ASCII))
+                    || wav.getInt(16) != 16 || wav.getShort(20) != 1 || wav.getShort(22) != 1
+                    || wav.getInt(24) != MicCue.RATE || wav.getInt(28) != MicCue.RATE * 2
+                    || wav.getShort(32) != 2 || wav.getShort(34) != 16
+                    || !"data".equals(new String(file, 36, 4, StandardCharsets.US_ASCII))
+                    || wav.getInt(40) != 2 * x.length) throw new AssertionError("cue WAV header");
+            for (int i = 0; i < x.length; i++)
+                if (wav.getShort(44 + i * 2) != x[i]) throw new AssertionError("cue WAV payload");
             int max = 0, first = 0, second = 0;
             for (int i = 1; i < x.length; i++) {
                 max = Math.max(max, Math.abs(x[i]));
                 if (x[i - 1] <= 0 && x[i] > 0) {
-                    if (i < MicCue.RATE * 94 / 1000) first++; else second++;
+                    if (i < MicCue.RATE * 130 / 1000) first++; else second++;
                 }
             }
-            if (x[0] != 0 || x[x.length - 1] != 0 || max < 6000 || max > 8000
-                    || x.length >= MicCue.RATE / 4 || (first < second) != on)
+            if (x[0] != 0 || x[x.length - 1] != 0 || max < 4800 || max > 6200
+                    || x.length < MicCue.RATE / 4 || x.length > MicCue.RATE / 3 || (first < second) != on)
                 throw new AssertionError("cue shape, pitch or level");
         }
-        System.out.println("cue: one per edge, spacing, pitch, duration and peak ok");
+        if (!MicCue.shouldPlay(true, true, true, 3, false, true, false)
+                || MicCue.shouldPlay(false, true, true, 3, false, true, false)
+                || MicCue.shouldPlay(true, false, true, 3, false, true, false)
+                || MicCue.shouldPlay(true, true, false, 3, false, true, false)
+                || MicCue.shouldPlay(true, true, true, 3, true, true, false)
+                || MicCue.shouldPlay(true, true, true, 0, false, true, false)
+                || MicCue.shouldPlay(true, true, true, 3, false, false, false)
+                || MicCue.shouldPlay(true, true, true, 3, false, true, true))
+            throw new AssertionError("cue media policy");
+        System.out.println("cue: edges, mute policy, WAV, pitch, duration and peak ok");
     }
 
     private static void overlay() {
         for (int w : new int[]{320, 480, 800}) {
             for (int h : new int[]{240, 384, 480}) {
                 OrbBounds b = new OrbBounds(w, h);
-                if (b.x(-100) <= 0 || b.x(2000) + b.width >= w || b.y(-50) <= 0
+                if (b.x(-100) < b.left || b.x(2000) + b.width > w - b.left || b.y(-50) < b.top
                         || b.y(2000) + b.height >= h || b.y(0) > b.y(h))
                     throw new AssertionError("window offscreen");
             }
         }
-        if (!OrbBounds.hide("com.lx04.ai.settings/.MainActivity") || !OrbBounds.hide("StatusBar")
-                || OrbBounds.hide("com.xiaomi.micolauncher/.Launcher")
-                || !OrbBounds.lockScreen("com.xiaomi.micolauncher/.LockScreenActivity"))
+        OrbBounds large = new OrbBounds(800, 480);
+        OrbBounds locked = new OrbBounds(800, 480, true);
+        OrbBounds tiny = new OrbBounds(100, 50);
+        OrbBounds portrait = new OrbBounds(480, 800);
+        if (!large.matches(800, 480, false) || large.matches(480, 800, false)
+                || large.matches(800, 480, true) || !locked.matches(800, 480, true)
+                || portrait.x(large.right) + portrait.width > 480
+                || large.y(portrait.bottom) + large.height > 480)
+            throw new AssertionError("stale bounds after rotation or lock");
+        for (int size = 1; size < 100; size++) {
+            OrbBounds small = new OrbBounds(size, size, true);
+            if (small.right + small.width > size || small.bottom + small.height > size)
+                throw new AssertionError("small display margins");
+        }
+        if (large.width < 410 || large.height < 108 || locked.width >= large.width || locked.height >= large.height
+                || tiny.width > 100 || tiny.height > 50
+                || OrbBounds.hide("com.lx04.ai.settings/.MainActivity")
+                || OrbBounds.hide("StatusBar") || OrbBounds.hide("com.xiaomi.micolauncher/.Launcher")
+                || OrbBounds.lockScreen("com.xiaomi.micolauncher/.Launcher")
+                || !OrbBounds.lockScreen("com.xiaomi.micolauncher/.LockScreenActivity")
+                || !OrbBounds.lockScreen("com.android.systemui/.Keyguard"))
             throw new AssertionError("window policy");
         System.out.println("orb: limits and foreground policy ok");
     }

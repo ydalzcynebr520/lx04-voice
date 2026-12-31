@@ -17,7 +17,7 @@ final class Overlay {
     private static final String TAG = "lx04-mic";
     private static VoiceOrb view;
     private static WindowManager wm;
-    private static boolean docked;
+    private static OrbBounds current;
     private static int lastX = -1, lastY = -1;
 
     private Overlay() {}
@@ -32,31 +32,34 @@ final class Overlay {
             Context app = context.getApplicationContext();
             PowerManager power = app.getSystemService(PowerManager.class);
             KeyguardManager keyguard = app.getSystemService(KeyguardManager.class);
-            if (!MicService.state.on || MicService.visible || OrbBounds.hide(focus) || !canDraw(app)
-                    || (power != null && !power.isInteractive())
-                    || (keyguard != null && keyguard.isKeyguardLocked())) {
+            if (!MicService.state.on || MicService.visible || !canDraw(app)
+                    || (power != null && !power.isInteractive())) {
                 hideNow();
                 return;
             }
-            boolean lock = OrbBounds.lockScreen(focus);
-            if (view != null && docked == lock) return;
+            boolean lock = OrbBounds.lockScreen(focus) || keyguard != null && keyguard.isKeyguardLocked();
+            WindowManager manager = app.getSystemService(WindowManager.class);
+            if (manager == null) { hideNow(); return; }
+            Point size = new Point();
+            manager.getDefaultDisplay().getSize(size);
+            if (current != null && current.matches(size.x, size.y, lock)) return;
             hideNow();
-            add(app, lock);
+            if (size.x > 0 && size.y > 0) add(app, manager, size, lock);
         } catch (RuntimeException e) {
             Log.w(TAG, "overlay unavailable", e);
             hideNow();
         }
     }
 
-    private static void add(Context app, boolean lock) {
-        WindowManager manager = app.getSystemService(WindowManager.class);
-        if (manager == null) return;
-        Point size = new Point();
-        manager.getDefaultDisplay().getSize(size);
-        OrbBounds bounds = new OrbBounds(size.x, size.y);
+    private static void add(Context app, WindowManager manager, Point size, boolean lock) {
+        OrbBounds bounds = new OrbBounds(size.x, size.y, lock);
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        if (lock) flags |= WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED;
         WindowManager.LayoutParams p = new WindowManager.LayoutParams(bounds.width, bounds.height,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                flags,
                 PixelFormat.TRANSLUCENT);
         p.gravity = Gravity.TOP | Gravity.LEFT;
         p.x = lock ? bounds.right : bounds.x(lastX < 0 ? (size.x - bounds.width) / 2 : lastX);
@@ -88,7 +91,8 @@ final class Overlay {
         manager.addView(bar, p);
         view = bar;
         wm = manager;
-        docked = lock;
+        current = bounds;
+        if (!android.animation.ValueAnimator.areAnimatorsEnabled()) return;
         bar.setAlpha(0f);
         bar.setScaleX(.91f);
         bar.setScaleY(.91f);
@@ -100,6 +104,7 @@ final class Overlay {
         WindowManager manager = wm;
         view = null;
         wm = null;
+        current = null;
         if (old == null || manager == null) return;
         try {
             old.animate().cancel();

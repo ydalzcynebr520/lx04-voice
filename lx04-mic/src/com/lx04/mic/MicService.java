@@ -82,7 +82,7 @@ public class MicService extends Service {
     private static final int A2DP_SINK = 11, HEADSET_CLIENT = 16;
     // The tinycap command line is adapted from LX04-BRIDGE, host/hw_capture.py (Apache-2.0, see NOTICE).
     // mivpm is stopped by setPcMic() before tinycap starts, never inside this long-lived command.
-    private static final String CAPTURE = "sleep 0.3; "
+    private static final String CAPTURE = "sleep 0.18; "
             + "exec tinycap /proc/self/fd/1 -D 0 -d 1 -c 1 -r 48000 -b 16 -T 86400 2>/dev/null";
     /** The sound card's own playback loopback: feeds the output meter and the echo canceller. */
     private static final String LOOPBACK =
@@ -104,6 +104,8 @@ public class MicService extends Service {
     private Thread monitorThread;
 
     private boolean restoring;
+    private MicState.Phase lastPhase;
+    private MicState.Call lastCall;
     private Runnable noPeerTimeout;
     private final Runnable retryRestore = () -> restore("retry");
     private final Runnable checkStream = new Runnable() {
@@ -147,6 +149,7 @@ public class MicService extends Service {
         f.addAction(CALL_AUDIO);
         f.addAction(CALL_LINK);
         f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        f.addAction(Intent.ACTION_SCREEN_OFF);
         try {
             registerReceiver(events, f);
             registered = true;
@@ -276,13 +279,17 @@ public class MicService extends Service {
     private void setPcMic(boolean on, String reason) {
         if (self != this) return;
         if (!state.request(on)) {
-            if (!on) disconnect(); // cancel even an early socket waiting for the first ON
+            if (!on) {
+                disconnect(); // cancel even an early socket waiting for the first ON
+                if (state.held && !restoring) restore("repeat-off");
+            }
             return;
         }
         close(switching);
         cancelCapture();
         int gen = state.generation;
         Log.i(TAG, "pc mic " + (on ? "on" : "off") + " reason=" + reason);
+        logState("mic-request");
         main.removeCallbacks(retryRestore);
         main.removeCallbacks(checkStream);
         if (noPeerTimeout != null) main.removeCallbacks(noPeerTimeout);
@@ -336,6 +343,7 @@ public class MicService extends Service {
                         if (!active(gen)) return;
                         state.ready = true;
                         if (!recheck) cues.edge(true);
+                        logState("ready");
                     });
                 } catch (IOException e) {
                     Log.w(TAG, "stop mivpm", e);
@@ -373,6 +381,17 @@ public class MicService extends Service {
     }
 
     private boolean active(int gen) { return self == this && state.active(gen); }
+
+    private void logState(String event) {
+        MicState.Phase phase = state.phase();
+        MicState.Call call = state.call;
+        if (phase != lastPhase || call != lastCall) {
+            lastPhase = phase;
+            lastCall = call;
+            Log.i(TAG, "state event=" + event + " phase=" + phase.name().toLowerCase(java.util.Locale.ROOT)
+                    + " call=" + call.name().toLowerCase(java.util.Locale.ROOT));
+        }
+    }
 
     private void restore(String reason) {
         if (self != this || state.on || restoring) return;
@@ -443,7 +462,7 @@ public class MicService extends Service {
             if (found != null && !found.equals(old)) {
                 ip = found;
                 prefs().edit().putString(TRUSTED_KEY, ip).apply();
-                Log.i(TAG, "trusted PC " + ip);
+                Log.i(TAG, "trusted PC learned");
             }
         } catch (IOException e) {
             Log.w(TAG, "learn pc", e);
@@ -452,7 +471,7 @@ public class MicService extends Service {
         try {
             boolean ok = command != null && "yes".equals(Adb.run(command));
             if (self != this) return;
-            if (ok != guarded) Log.w(TAG, "port 5555 guarded: " + ok);
+            if (ok != guarded) Log.w(TAG, "ADB guard changed=" + ok);
             guarded = ok;
         } catch (IOException e) {
             guarded = false;
@@ -562,13 +581,14 @@ public class MicService extends Service {
                 try (BluetoothSocket pc = server.accept()) {
                     if (!links.register(token, pc) || self != this) continue;
                     server.close();
+                    Log.i(TAG, "RFCOMM accepted");
                     // The PC can connect just after the UDP ACK, before the main looper runs ON.
                     for (int i = 0; i < 20 && self == this && !state.on && token == links.epoch(); i++) sleep(15);
                     int gen = state.generation;
                     if (token != links.epoch()) continue;
                     // Android can silently accept a temporary "just works" pairing.
                     if (pc.getRemoteDevice().getBondState() != BluetoothDevice.BOND_BONDED)
-                        Log.w(TAG, "refused unpaired " + pc.getRemoteDevice());
+                        Log.w(TAG, "RFCOMM refused unpaired peer");
                     else if (active(gen)) {
                         try {
                             stream(pc, gen);
@@ -601,16 +621,16 @@ public class MicService extends Service {
             limit.cancel();
         }
         if (!active(gen)) return;
-        String name = label(pc.getRemoteDevice());
+        String peerLabel = label(pc.getRemoteDevice());
         lastFrame = System.nanoTime();
         main.post(() -> {
             if (!active(gen)) return;
             refreshCall();
-            state.peer = name;
+            state.peer = peerLabel;
             main.removeCallbacks(noPeerTimeout);
             main.postDelayed(checkStream, 5000);
         });
-        Log.i(TAG, "connected " + name);
+        Log.i(TAG, "RFCOMM stream connected");
         clock.execute(() -> syncClock(now, gen, pc));
         Adpcm out = new Adpcm(pc.getOutputStream());
         while (active(gen)) {
@@ -655,7 +675,8 @@ public class MicService extends Service {
                 capture.start(CAPTURE);
             }
             if (!listening(gen)) return;
-            readFully(capture.in, new byte[96000]); // the ADC pops for about a second after opening
+            Log.i(TAG, "capture start");
+            readFully(capture.in, new byte[48000]); // discard about 500 ms of ADC startup pop
             pump(capture.in, out, gen);
         } catch (IOException e) {
             if (listening(gen) && !capture.closed) throw e;
@@ -670,6 +691,7 @@ public class MicService extends Service {
     private static void stopMic() throws IOException {
         if (micCapture == null) return;
         try {
+            Log.i(TAG, "capture stop");
             micCapture.close();
             micCapture = null;
             state.cleanupFailed = false;
@@ -782,7 +804,12 @@ public class MicService extends Service {
                 mic.add(y);
                 if (first) {
                     first = false;
-                    main.post(() -> { if (listening(gen)) state.capturing = true; });
+                    main.post(() -> {
+                        if (listening(gen)) {
+                            state.capturing = true;
+                            logState("first-frame");
+                        }
+                    });
                 }
             }
         } finally {
@@ -873,18 +900,20 @@ public class MicService extends Service {
         try {
             AudioManager audio = getSystemService(AudioManager.class);
             if (audio == null || bluetooth == null) return MicState.Call.UNKNOWN;
-            boolean busy = audio.getMode() != AudioManager.MODE_NORMAL || audio.isBluetoothScoOn();
-            if (busy) return MicState.Call.ACTIVE;
+            boolean modeCall = MicState.deviceCallMode(audio.getMode());
             int linkState = bluetooth.getProfileConnectionState(HEADSET_CLIENT);
             List<BluetoothDevice> devices = headset == null ? null : headset.getConnectedDevices();
             if (devices == null || devices.isEmpty())
-                return MicState.callSnapshot(busy, linkState == BluetoothProfile.STATE_DISCONNECTED ? 0 : -1);
+                return MicState.callSnapshot(modeCall,
+                        linkState == BluetoothProfile.STATE_DISCONNECTED ? 0 : -1);
+            int snapshot = 0;
             for (BluetoothDevice d : devices) {
                 int audioState = (int) headset.getClass().getMethod("getAudioState", BluetoothDevice.class)
                         .invoke(headset, d);
-                if (audioState != 0) return MicState.callSnapshot(busy, audioState);
+                if (audioState > 0) return MicState.callSnapshot(modeCall, audioState);
+                if (audioState < 0) snapshot = -1;
             }
-            return MicState.Call.IDLE;
+            return MicState.callSnapshot(modeCall, snapshot);
         } catch (ReflectiveOperationException | RuntimeException e) {
             if (callRetries == 0) Log.w(TAG, "call state unavailable", e);
             return MicState.Call.UNKNOWN;
@@ -900,7 +929,9 @@ public class MicService extends Service {
         main.removeCallbacks(pollCall);
         if (state.call != call) {
             state.call = call;
+            logState("call-update");
             if (call != MicState.Call.IDLE) {
+                cues.silence();
                 state.capturing = false;
                 pauseCapture();
             }
@@ -920,7 +951,11 @@ public class MicService extends Service {
 
     private final BroadcastReceiver events = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
-            if (i == null) return;
+            if (self != MicService.this || i == null) return;
+            if (Intent.ACTION_SCREEN_OFF.equals(i.getAction())) {
+                Overlay.hideNow();
+                return;
+            }
             BluetoothDevice d;
             try {
                 d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
@@ -928,7 +963,7 @@ public class MicService extends Service {
                 Log.w(TAG, "invalid Bluetooth event", invalid);
                 return;
             }
-            if (self != MicService.this || d == null && !BluetoothAdapter.ACTION_STATE_CHANGED.equals(i.getAction())) return;
+            if (d == null && !BluetoothAdapter.ACTION_STATE_CHANGED.equals(i.getAction())) return;
             if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(i.getAction())) {
                 if (i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, 0) == BluetoothDevice.BOND_BONDED && pairing()) use(d);
             } else if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(i.getAction())) {
@@ -947,7 +982,7 @@ public class MicService extends Service {
                 else if (state == BluetoothProfile.STATE_DISCONNECTED && d.equals(player)) player = null;
                 if (d.equals(player) && prefs().getString("source", null) == null)
                     prefs().edit().putString("source", d.getAddress()).apply();
-                Log.i(TAG, "playback " + state + " " + label(d));
+                Log.i(TAG, "playback state=" + state);
             }
         }
     };

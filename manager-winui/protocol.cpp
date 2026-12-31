@@ -1,5 +1,7 @@
 #include "core.h"
+#ifndef LX04_OFFLINE_TEST
 #include "protocol.h"
+#endif
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <mstcpip.h>
@@ -9,7 +11,12 @@ namespace {
 using Packet=std::array<unsigned char,38>;
 std::array<unsigned char,32> tag(Packet const& packet,ULONG n){
     std::array<unsigned char,32> hash{};
-    auto result=BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE,const_cast<PUCHAR>(controlKey),sizeof controlKey,
+    auto result=BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE,
+#ifdef LX04_OFFLINE_TEST
+                      nullptr,0,
+#else
+                      const_cast<PUCHAR>(controlKey),sizeof controlKey,
+#endif
                       const_cast<PUCHAR>(packet.data()),n,hash.data(),(ULONG)hash.size());
     require(result>=0,L"无法验证 UDP 消息");return hash;
 }
@@ -64,6 +71,8 @@ ULONG exchangePacket(Context const& ctx,int action,ULONG target,std::set<ULONG> 
     SOCKET sock=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
     require(sock!=INVALID_SOCKET,L"无法创建 UDP 套接字");
     struct Close{SOCKET fd;~Close(){closesocket(fd);}} close{sock};
+    u_long mode=1;
+    require(!ioctlsocket(sock,FIONBIO,&mode),L"无法设置 UDP 非阻塞模式");
     BOOL yes=TRUE,no=FALSE;DWORD n{};
     if(!target)require(!setsockopt(sock,SOL_SOCKET,SO_BROADCAST,(char*)&yes,sizeof yes),L"无法启用广播");
     WSAIoctl(sock,_WSAIOW(IOC_VENDOR,12),&no,sizeof no,nullptr,0,&n,nullptr,nullptr);
@@ -74,6 +83,7 @@ ULONG exchangePacket(Context const& ctx,int action,ULONG target,std::set<ULONG> 
         ctx.test();
         bool delivered=false;
         for(auto addr:targets){
+            ctx.test();
             remote.sin_addr.s_addr=addr;
             if(sendto(sock,(char*)p.data(),37,0,(sockaddr*)&remote,sizeof remote)==37)
                 delivered=sent=true;
@@ -124,7 +134,8 @@ struct Peer {
         }catch(...){
             if(!sent)throw;
             S error=errorText();pinned=addr;
-            if(send(2,addr,3,ignored))pinned=0;
+            try{if(send(2,addr,3,ignored))pinned=0;}
+            catch(...){/* Retain the original failure and keep OFF pinned for recovery. */}
             fail(error+(pinned?L" · 同地址 MIC_OFF 未确认，请手动关闭":L" · 已向同一音箱补发并确认 MIC_OFF"));
         }
         return addr;
@@ -143,9 +154,9 @@ std::mutex gate;
 Peers peers;
 ULONG cachedPeer(int port){
     auto name=port==38888?S(L"control-peer.txt"):L"control-peer-"+to_wstring(port)+L".txt";
-    std::ifstream file(bridgeDir()/name);char buf[64]{};
-    if(file.getline(buf,sizeof buf)){
-        IN_ADDR addr{};auto s=trim(decode(buf));
+    std::ifstream file(checked(bridgeDir(),name),std::ios::binary);char buf[64]{};
+    if(file && !file.read(buf,sizeof buf) && file.eof() && !memchr(buf,0,(size_t)file.gcount())){
+        IN_ADDR addr{};auto s=trim(decode({buf,(size_t)file.gcount()}));
         if(InetPtonW(AF_INET,s.c_str(),&addr)==1 && unicast(addr.s_addr))return addr.s_addr;
     }
     return 0;
@@ -181,8 +192,13 @@ void protocolTests(){
             char b[]={hex[i*2],hex[i*2+1],0};dest[i]=(BYTE)strtoul(b,nullptr,16);
         }
     };
+#ifdef LX04_OFFLINE_TEST
+    parse(p,"4C5830344D49433101123456780011223344556677CCF4258949B84C8EDD7E28E02A91C62D");
+    parse(ack,"4C5830344D4943318112345678001122334455667700009E3CE593DEADDF4FB813AAFC30B6A6");
+#else
     parse(p,"4C5830344D494331011234567800112233445566779E3097483160C97D07F771AB7E998207");
     parse(ack,"4C5830344D4943318112345678001122334455667700770295F9D17E400A6BB3BF6C2BD70C09");
+#endif
     Packet original=p;sign(p);require(original==p && verify(p,ack),L"UDP 协议向量校验失败");
     ack[32]^=1;require(!verify(p,ack),L"UDP 异常应答未被拒绝");
     ULONG a=htonl(0xc0000201),b=htonl(0xc0000202),found=0;
@@ -211,6 +227,12 @@ void protocolTests(){
     bool failed=false;
     try{peer.transact(1,wire);}catch(Failure const&){failed=true;}
     require(failed && !peer.pinned && trace==decltype(trace){{3,a},{1,a},{2,a}},L"UDP 丢失回执后未正确释放");
+    bool retained=false;
+    try{peer.transact(1,[](int op,ULONG addr,int,bool& sent){
+        if(op==2)fail(L"fixture");
+        sent=true;return op==1?0UL:addr;
+    });}catch(Failure const& e){retained=e.message.find(L"MIC_OFF 未确认")!=S::npos;}
+    require(retained&&peer.pinned==a,L"补偿异常丢失原地址或提示");
     trace.clear();peer=Peer{b};
     try{peer.transact(2,wire);}catch(Failure const&){}
     require(trace==decltype(trace){{3,b}},L"UDP 释放切换到其他设备");

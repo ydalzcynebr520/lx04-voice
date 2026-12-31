@@ -14,7 +14,7 @@ LX04 语音交互组合项目，将设备端 Android 应用、Windows 桥接与�
 ## 协作关系
 
 - `manager-winui` 通过 ADB 管理设备并启动或安装 `lx04-mic`、`daai-ai`，同时管理本机 `mic-bridge`。
-- `mic-bridge` 监听默认录音端点，通过带 HMAC 认证的 UDP 控制与蓝牙 RFCOMM 链路触发设备端按需采集与音频回传。
+- `mic-bridge` 监听 VB-CABLE 的 `CABLE Output` 录音端点，通过带 HMAC 认证的 UDP 控制与蓝牙 RFCOMM 链路触发设备端按需采集与音频回传。
 - `lx04-mic` 提供 `content://com.lx04.mic.status/held` 状态；`daai-ai` 读取该状态，在电脑占用麦克风时暂停唤醒/识别/播报，释放后恢复。
 - 各子项目通过设备协议和同一配置/目录布局协作；`manager-winui` 的发布目录位于其自身 `pc/artifacts/` 下，默认由程序位置推导项目根目录。
 

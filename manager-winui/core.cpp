@@ -112,10 +112,21 @@ void atomicWrite(Path const& file,std::string_view data){
     }catch(...){h.close();DeleteFileW(tmp.c_str());throw;}
 }
 S tail(Path const& file,int count){
-    std::ifstream in(file,std::ios::binary|std::ios::ate);
-    if(!in) return L"尚无可读文件 · "+file.filename().wstring();
-    auto n=(size_t)std::min<std::streamoff>(in.tellg(),512*1024);
-    std::string raw(n,0);in.seekg(-(std::streamoff)n,std::ios::end);in.read(raw.data(),n);
+    winrt::file_handle h{CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    if(!h)return L"尚无可读文件 · "+file.filename().wstring();
+    BY_HANDLE_FILE_INFORMATION info{};check(GetFileInformationByHandle(h.get(),&info));
+    require(!(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT),L"拒绝重定向日志文件");
+    LARGE_INTEGER size{},offset{};check(GetFileSizeEx(h.get(),&size));
+    auto n=(DWORD)std::min<LONGLONG>(size.QuadPart,512*1024);
+    offset.QuadPart=size.QuadPart-n;check(SetFilePointerEx(h.get(),offset,nullptr,FILE_BEGIN));
+    std::string raw(n,0);DWORD got=0;
+    check(ReadFile(h.get(),raw.data(),n,&got,nullptr));raw.resize(got);
+    if(offset.QuadPart>0){
+        auto newline=raw.find('\n');
+        if(newline==std::string::npos)return L"日志行过长，已省略";
+        raw.erase(0,newline+1);
+    }
     while(!raw.empty() && (raw.back()=='\r'||raw.back()=='\n'))raw.pop_back();
     size_t start=raw.size();
     while(start>0 && count>0) {if(raw[--start]=='\n' && --count==0){++start;break;}}

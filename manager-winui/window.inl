@@ -222,6 +222,9 @@ int runApp(){
     check(argv!=nullptr);V args(argv+1,argv+argc);LocalFree(argv);
     options.smoke=std::find(args.begin(),args.end(),L"--smoke-test")!=args.end();
     options.offline=options.smoke||std::find(args.begin(),args.end(),L"--offline")!=args.end();
+#ifdef LX04_OFFLINE_TEST
+    options.offline=true;
+#endif
     options.minimized=std::find(args.begin(),args.end(),L"--minimized")!=args.end();
     bool login=std::find(args.begin(),args.end(),L"--login")!=args.end();
     if(options.smoke){

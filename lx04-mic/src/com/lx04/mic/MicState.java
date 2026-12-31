@@ -50,8 +50,14 @@ final class MicState {
 
     void suspend() { ready = capturing = false; }
 
-    static Call callSnapshot(boolean audioBusy, int headsetAudio) {
-        if (audioBusy || headsetAudio > 0) return Call.ACTIVE;
+    /** Only telephony/ringtone modes are a safe mode-only call signal. Communication mode is
+     * intentionally ignored because PC VoIP playback may use it without owning this microphone. */
+    static boolean deviceCallMode(int mode) {
+        return mode == 1 || mode == 2; // MODE_RINGTONE or MODE_IN_CALL
+    }
+
+    static Call callSnapshot(boolean deviceCallMode, int headsetAudio) {
+        if (deviceCallMode || headsetAudio > 0) return Call.ACTIVE;
         return headsetAudio == 0 ? Call.IDLE : Call.UNKNOWN;
     }
 

@@ -15,7 +15,11 @@ import threading
 import time
 import unittest
 
-import lx04_bt as lx
+if os.getenv("LX04_CLI_OFFLINE_TEST") == "1":
+    from tests.offline_reference import reference
+    lx = reference()
+else:
+    import lx04_bt as lx
 
 BUILD = Path(__file__).resolve().parent / "build"
 CLI = BUILD / "lx04-test-mic.exe"
@@ -251,9 +255,7 @@ class CliTests(unittest.TestCase):
             if len(alive) <= 1:
                 break
             time.sleep(.05)
-        results = [(p.pid, p.returncode) for p in contenders]
-        log = self.app / "lx04-mic.log"
-        details = (results, log.read_text(encoding="utf8") if log.exists() else "")
+        details = [p.returncode for p in contenders]
         self.assertEqual(len(alive), 1, details)
         self.assertTrue(all(p.returncode in (0, None) for p in contenders), details)
         self.wait_ready(alive[0])

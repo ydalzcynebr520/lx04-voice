@@ -138,13 +138,16 @@ wstring cable() {
 }
 
 class Wasapi final : public Sink {
+    wstring id;
     Handle wake = event(false);
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> render;
     UINT32 size = 0;
     bool running = false;
 public:
-    explicit Wasapi(const wstring& id) {
+    explicit Wasapi(const wstring& endpoint) : id(endpoint) {}
+    HANDLE ready() const override { return wake.get(); }
+    void start(Buffer& buffer) override {
         ComPtr<IMMDeviceEnumerator> enumerator;
         check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                IID_PPV_ARGS(&enumerator)), "MMDeviceEnumerator");
@@ -158,24 +161,20 @@ public:
         check(client->GetBufferSize(&size), "WASAPI GetBufferSize");
         check(client->SetEventHandle(wake.get()), "WASAPI SetEventHandle");
         check(client->GetService(IID_PPV_ARGS(&render)), "WASAPI GetService");
-    }
-    HANDLE ready() const override { return wake.get(); }
-    void start() override {
-        BYTE* data;
-        check(render->GetBuffer(size, &data), "WASAPI prime");
-        check(render->ReleaseBuffer(size, AUDCLNT_BUFFERFLAGS_SILENT), "WASAPI silence");
+        if (!size || !write(buffer)) throw std::runtime_error("WASAPI 无可用预填缓冲");
         check(client->Start(), "WASAPI Start");
         running = true;
     }
-    void write(Buffer& buffer) override {
+    bool write(Buffer& buffer) override {
         UINT32 padding;
         check(client->GetCurrentPadding(&padding), "WASAPI padding");
-        if (padding >= size) return;
+        if (padding >= size) return false;
         UINT32 count = size - padding;
         BYTE* data;
         check(render->GetBuffer(count, &data), "WASAPI GetBuffer");
         buffer.render(reinterpret_cast<short*>(data), count);
         check(render->ReleaseBuffer(count, 0), "WASAPI ReleaseBuffer");
+        return true;
     }
     ~Wasapi() { if (running) client->Stop(); }
 };
@@ -189,10 +188,18 @@ static WSANETWORKEVENTS network(SOCKET s, HANDLE ready) {
     if (events.lNetworkEvents & FD_CLOSE) throw std::runtime_error("蓝牙链路断开");
     return events;
 }
+void StreamProgress::report(Tick detect) {
+    auto flush = [detect](const char* stage, std::atomic<Tick>& slot) {
+        if (Tick t = slot.exchange(0)) log(timing(stage, detect, t));
+    };
+    flush("rfcomm", connected);
+    flush("first_packet", packet);
+    flush("render", rendering);
+}
 AudioStats stream(SOCKET s, const sockaddr* addr, int len, Sink& sink, HANDLE stop, DWORD duration,
-                  std::atomic_bool* stable) {
+                  std::atomic_bool* stable, StreamProgress* progress) {
     Handle ready = event();
-    HANDLE wait[] = {stop, ready.get(), sink.ready()};
+    HANDLE wait[] = {stop, ready.get(), nullptr};
     // Nonblocking from connect onwards. Only this thread ever touches the socket and WASAPI.
     if (signaled(stop)) return {};
     if (WSAEventSelect(s, ready.get(), FD_CONNECT | FD_WRITE | FD_READ | FD_CLOSE))
@@ -208,6 +215,7 @@ AudioStats stream(SOCKET s, const sockaddr* addr, int len, Sink& sink, HANDLE st
     int sent = 0;
     while (sent < 8) {
         if (signaled(stop)) return {};
+        if (now() >= deadline) throw std::runtime_error("蓝牙连接超时");
         if (connected) {
             if (!sent) stamp = timestamp(std::time(nullptr));
             int n = send(s, reinterpret_cast<const char*>(stamp.data()) + sent, 8 - sent, 0);
@@ -220,9 +228,9 @@ AudioStats stream(SOCKET s, const sockaddr* addr, int len, Sink& sink, HANDLE st
         if (r == WAIT_TIMEOUT || now() >= deadline) throw std::runtime_error("蓝牙连接超时");
         if (network(s, ready.get()).lNetworkEvents & FD_CONNECT) connected = true;
     }
+    if (progress) progress->mark(progress->connected, now());
     if (WSAEventSelect(s, ready.get(), FD_READ | FD_CLOSE)) fail("RFCOMM read events", WSAGetLastError());
     Buffer b;
-    sink.start();
     Tick start = now(), lastRender = start;
     size_t rendered = 0;
     Tick end = duration ? start + duration : UINT64_MAX;
@@ -231,9 +239,10 @@ AudioStats stream(SOCKET s, const sockaddr* addr, int len, Sink& sink, HANDLE st
         if (t >= end) return b.stats;
         Tick packetDeadline = (b.stats.packets ? b.stats.last : start) + 5000;
         if (t >= packetDeadline) throw std::runtime_error("蓝牙 5 秒未收到完整音频包");
-        if (t >= lastRender + 3000) throw std::runtime_error("CABLE Input 输出超时");
-        DWORD timeout = remaining(std::min({end, packetDeadline, lastRender + 3000}), t);
-        DWORD result = WaitForMultipleObjects(3, wait, FALSE, timeout);
+        Tick renderDeadline = wait[2] ? lastRender + 3000 : UINT64_MAX;
+        if (t >= renderDeadline) throw std::runtime_error("CABLE Input 输出超时");
+        DWORD timeout = remaining(std::min({end, packetDeadline, renderDeadline}), t);
+        DWORD result = WaitForMultipleObjects(wait[2] ? 3 : 2, wait, FALSE, timeout);
         if (result == WAIT_OBJECT_0) return b.stats;
         if (result == WAIT_FAILED) fail("音频事件等待", GetLastError());
         if (result == WAIT_TIMEOUT) continue;
@@ -245,12 +254,22 @@ AudioStats stream(SOCKET s, const sockaddr* addr, int len, Sink& sink, HANDLE st
             if (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK) continue;
             if (n < 0) fail("蓝牙接收", WSAGetLastError());
             if (!n) throw std::runtime_error("蓝牙音频 EOF");
+            bool first = !b.stats.packets;
             b.feed(data, n, now());
+            if (first && b.stats.packets && progress) progress->mark(progress->packet, b.stats.first);
+            if (!wait[2] && b.available() >= 3 * frames) {
+                if (signaled(stop)) return b.stats;
+                sink.start(b);
+                wait[2] = sink.ready();
+                if (!wait[2]) throw std::runtime_error("WASAPI 缺少输出事件");
+                lastRender = now();
+                if (progress) progress->mark(progress->rendering, lastRender);
+            }
         }
-        if (result == WAIT_OBJECT_0 + 2 || signaled(sink.ready())) {
+        if (wait[2] && (result == WAIT_OBJECT_0 + 2 || signaled(wait[2]))) {
             auto available = b.available();
             auto underruns = b.stats.underruns;
-            sink.write(b);
+            if (!sink.write(b)) continue;
             lastRender = now();
             if (stable && !stable->load()) {
                 if (underruns != b.stats.underruns) rendered = 0;
@@ -267,11 +286,15 @@ Session::Session(Devices selected, DWORD ms) : devices(std::move(selected)), dur
 }
 void Session::stop() {
     SetEvent(cancel.get());
-    WaitForSingleObject(worker.get(), INFINITE);
+    if (worker) {
+        WaitForSingleObject(worker.get(), INFINITE);
+        worker.reset();
+    }
 }
 unsigned __stdcall Session::run(void* arg) {
     auto& self = *static_cast<Session*>(arg);
     try {
+        if (!self.devices.address) throw std::runtime_error("RFCOMM 缺少蓝牙地址");
         Com com;
         auto sink = renderer(self.devices.endpoint);
         Socket s(socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM));
@@ -280,7 +303,7 @@ unsigned __stdcall Session::run(void* arg) {
         remote.btAddr = self.devices.address;
         remote.port = 22;
         self.stats = stream(s.fd, reinterpret_cast<sockaddr*>(&remote), sizeof(remote),
-                            *sink, self.cancel.get(), self.duration, &self.stable);
+                            *sink, self.cancel.get(), self.duration, &self.stable, &self.progress);
     } catch (const std::exception& e) {
         self.error = e.what();
     }

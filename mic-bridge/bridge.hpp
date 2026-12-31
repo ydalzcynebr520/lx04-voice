@@ -96,7 +96,7 @@ struct Options {
     Mode mode = Mode::automatic;
     bool adb = false, noAudio = false;
     wstring path, serial, peer;
-    DWORD debounce = 1200, retry = 3000, poll = 2000, simulate = 0;
+    DWORD debounce = 1200, retry = 3000, poll = 2000, simulate = 0, linger = 0;
     USHORT port = 38888;
 };
 Options parse(int argc, wchar_t** argv);
@@ -110,7 +110,8 @@ bool valid(const Packet& p, const BYTE* data, int length);
 bool unicast(ULONG ip);
 bool addResponder(ULONG& found, ULONG src);
 bool adbSuccess(string response);
-string runAdb(const wstring& path, const vector<wstring>& args, HANDLE cancel, DWORD timeout = 8000);
+string runAdb(const wstring& path, const vector<wstring>& args, HANDLE cancel, DWORD timeout = 8000,
+              bool* launched = nullptr);
 
 class Control {
     Options options;
@@ -155,13 +156,19 @@ wstring cable();
 uint64_t speaker();
 struct Sink {
     virtual HANDLE ready() const = 0;
-    virtual void start() = 0;
-    virtual void write(Buffer& b) = 0;
+    virtual void start(Buffer& b) = 0;
+    virtual bool write(Buffer& b) = 0;
     virtual ~Sink() = default;
 };
 std::unique_ptr<Sink> renderer(const wstring& id);
+struct StreamProgress {
+    Handle wake = event(false);
+    std::atomic<Tick> connected{0}, packet{0}, rendering{0};
+    void mark(std::atomic<Tick>& slot, Tick t) { slot.store(t); SetEvent(wake.get()); }
+    void report(Tick detect);
+};
 AudioStats stream(SOCKET s, const sockaddr* addr, int len, Sink& sink, HANDLE stop, DWORD duration = 0,
-                  std::atomic_bool* stable = nullptr);
+                  std::atomic_bool* stable = nullptr, StreamProgress* progress = nullptr);
 class Session {
     Handle cancel = event(), worker;
     Devices devices;
@@ -169,6 +176,7 @@ class Session {
     static unsigned __stdcall run(void* arg);
 public:
     string error;
+    StreamProgress progress;
     std::atomic_bool stable{false};
     AudioStats stats;
     explicit Session(Devices devices, DWORD ms = 0);
@@ -178,7 +186,9 @@ public:
     ~Session() { stop(); }
 };
 
+bool cableOutputLabel(const wchar_t* name) noexcept;
 class Monitor {
+    friend void sessionTests();
     struct Impl;
     std::unique_ptr<Impl> impl;
 public:
@@ -195,12 +205,18 @@ inline bool application(bool active, HRESULT system, DWORD pid) {
 
 // The main loop is the sole writer. All deadlines use the same monotonic millisecond clock.
 enum class Task { wait, activate, release };
+enum class Release { idle, unknownGrace, link, reset, stop, startup };
+const char* reasonName(Release reason);
+string timing(const char* stage, Tick detect, Tick at);
 struct Switch {
     DWORD debounce, retry;
+    DWORD linger = 0;
     bool active = false, pending = false;
     unsigned failures = 0, ons = 0, offs = 0;
     Tick retryAt = 0, due = 0, activated = 0, offDeadline = 0;
-    std::optional<Tick> since, unknown;
+    std::optional<Tick> since, unknown, uncertainUntil;
+    Release reason = Release::idle;
+    void clearTimers();
     Task sample(std::optional<bool> busy, Tick t, bool lost = false);
     bool controlOnly = false;
     void started(Tick t, bool noAudio = false);
