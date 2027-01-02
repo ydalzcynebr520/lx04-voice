@@ -11,6 +11,7 @@ final class ThinkingOverlay {
     static final long SUPPRESS_POLL_MS = 2500L;
     /** Covers the largest configured deadline (aiTimeoutSec max 180s + 15s) with margin. */
     static final int MAX_POSTS = 32;
+    static final int MAX_SEND_FAILURES = 3;
 
     private ThinkingOverlay() {}
 

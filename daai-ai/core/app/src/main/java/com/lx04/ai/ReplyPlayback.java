@@ -19,7 +19,9 @@ final class ReplyPlayback {
 
     boolean request(String content, long observedAt) {
         if (expected == null || observedAt < sentAt) return false;
-        if (AsrParser.isThinkingPlaceholder(content) || !AsrParser.matchesReply(content, expected)) {
+        // A delayed thinking placeholder must never clear the final reply's matched/started state.
+        if (AsrParser.isThinkingPlaceholder(content)) return false;
+        if (!AsrParser.matchesReply(content, expected)) {
             // A reminder or an older request can replace the current stock TTS.
             // Its untagged playback callbacks cannot establish our follow-up state.
             matchedAt = startedAt = -1;

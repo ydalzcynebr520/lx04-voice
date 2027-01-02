@@ -444,6 +444,8 @@ public final class VoiceRegression {
                 && !player.started() && !player.finish(2200), "one finish");
         player.begin("回复", 2400);
         require(player.request("回复", 2500) && player.start(2600), "new reply");
+        require(!player.request(ThinkingOverlay.PLACEHOLDER, 2700) && player.started(),
+                "late placeholder preserves final playback");
         require(!player.request("时间到了，该起床了", 2800) && !player.started() && !player.finish(3500), "alarm");
         require(VideoBridge.videoQueryFrom("看看今天天气") == null, "weather routing");
         require(VideoBridge.videoQueryFrom("看看我的电脑状态") == null, "PC routing");

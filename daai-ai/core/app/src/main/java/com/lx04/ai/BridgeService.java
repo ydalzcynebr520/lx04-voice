@@ -130,6 +130,7 @@ public class BridgeService extends Service {
     private volatile int armGen;
     private volatile long armDispatchedAt;
     private int thinkingPosts = 0;
+    private int thinkingFailures = 0;
     private String lastAsrNorm = "";
     private long lastAsrNormAt = 0L;
 
@@ -287,12 +288,15 @@ public class BridgeService extends Service {
             main.removeCallbacks(this);
             boolean sent = XiaomiBridge.sendAiTts(BridgeService.this, ThinkingOverlay.PLACEHOLDER, true);
             if (!sent) {
-                DiagLog.w(TAG, "thinking placeholder send failed; retrying");
-                if (ThinkingOverlay.shouldPost(available(), busy, nativeSpeaking,
+                thinkingFailures++;
+                DiagLog.w(TAG, "thinking placeholder send failed attempt " + thinkingFailures);
+                if (thinkingFailures < ThinkingOverlay.MAX_SEND_FAILURES
+                        && ThinkingOverlay.shouldPost(available(), busy, nativeSpeaking,
                         replyTtsRequested, pendingAfterArm != null, thinkingPosts))
                     main.postDelayed(this, ThinkingOverlay.RETRY_MS);
                 return;
             }
+            thinkingFailures = 0;
             thinkingPosts++;
             setStatus("深度思考中…");
             DiagLog.i(TAG, "thinking placeholder #" + thinkingPosts + " (WakeupView 8s keepalive)");
@@ -514,6 +518,7 @@ public class BridgeService extends Service {
         busy = nativeSpeaking = replyTtsRequested = false;
         playback.reset();
         thinkingPosts = 0;
+        thinkingFailures = 0;
         turnStartedAt = 0L;
         sSuppressOverlayUntil = 0L;
         main.removeCallbacks(aiDeadline);
@@ -928,7 +933,8 @@ public class BridgeService extends Service {
                 if (followupActive && observedAt - followupStartedAt > 1500L) {
                     onFollowupDismissed();
                 } else if (AsrParser.isOverlayDismissLine(line)
-                        && busy && !nativeSpeaking && !replyTtsRequested && pendingAfterArm == null) {
+                        && busy && !nativeSpeaking && !replyTtsRequested && pendingAfterArm == null
+                        && SystemClock.elapsedRealtime() >= sSuppressOverlayUntil) {
                     DiagLog.w(TAG, "WakeupView dismissed while thinking -> cancel background seq=" + turnSeq);
                     cancelAiWork(End.DISMISS);
                     lastAsrText = lastAsrNorm = lastReplyText = "";
@@ -1272,6 +1278,7 @@ public class BridgeService extends Service {
         replyTtsRequested = false;
         playback.reset();
         thinkingPosts = 0;
+        thinkingFailures = 0;
         armGen++;
         turnStartedAt = 0L;
         lastReplyEndAt = SystemClock.elapsedRealtime();
