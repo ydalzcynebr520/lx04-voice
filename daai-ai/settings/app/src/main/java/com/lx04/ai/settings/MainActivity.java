@@ -255,7 +255,7 @@ public class MainActivity extends Activity {
         baseEdit = Ui.edit(this, "https://magpie.example.com/v1", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         apiCard.addView(baseEdit, inputLp());
         apiCard.addView(fieldLabel("API Key"));
-        keyEdit = Ui.edit(this, "sk-… / xiaomilx04", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        keyEdit = Ui.edit(this, "sk-… / API Key", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         apiCard.addView(keyEdit, inputLp());
         apiCard.addView(fieldLabel("模型"));
         LinearLayout modelRow = new LinearLayout(this);

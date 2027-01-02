@@ -7,7 +7,6 @@ import android.util.Base64;
 
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
-import java.security.MessageDigest;
 import java.util.Arrays;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -62,12 +61,5 @@ final class CredentialStore {
         byte[] blob = Arrays.copyOf(iv, iv.length + bytes.length);
         System.arraycopy(bytes, 0, blob, iv.length, bytes.length);
         edit.putString(field + ".sealed", Base64.encodeToString(blob, Base64.NO_WRAP));
-    }
-
-    // Discard the retired bundled value during migration without embedding it again.
-    static boolean retired(String value) throws Exception {
-        byte[] retired = {40, 53, -69, -40, 55, 91, 0, 89, -84, -48, 90, 9, -36, 73, -49, -70, -112, 20, -76, 118, -31, 108, 79, 11, 52, -108, -106, -54, -72, 20, 73, -85};
-        return MessageDigest.isEqual(retired, MessageDigest.getInstance("SHA-256")
-                .digest(value.getBytes(StandardCharsets.UTF_8)));
     }
 }

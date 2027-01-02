@@ -13,7 +13,7 @@ public final class Remote {
     public static class Config {
         public String protocol = "openai";
         public String baseUrl = "https://magpie.example.com/v1";
-        public String apiKey = "xiaomilx04";
+        public String apiKey = "";
         public String model = "workbuddy-ai/deepseek-v4.1-flash";
         public String systemPrompt = "你是小爱，一个运行在智能闹钟上的语音助手。回答要简短、自然、口语化，一般不超过两句话；不要使用 Markdown、列表或表情符号。";
         public int maxTokens = 640;

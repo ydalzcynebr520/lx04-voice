@@ -79,8 +79,7 @@ public class Cfg {
             s.apiKey = CredentialStore.read(sp, "apiKey", s.aiEndpoint());
             s.mcpToken = CredentialStore.read(sp, "mcpToken", s.pcEndpoint());
             if (sp.contains("apiKey") || sp.contains("mcpToken")) {
-                String old = sp.getString("apiKey", s.apiKey).trim();
-                s.apiKey = CredentialStore.retired(old) ? "" : old;
+                s.apiKey = sp.getString("apiKey", s.apiKey).trim();
                 s.mcpToken = sp.getString("mcpToken", s.mcpToken).trim();
                 SharedPreferences.Editor migration = sp.edit();
                 s.writeCredentials(migration);
@@ -197,7 +196,6 @@ public class Cfg {
         e.putString("protocol", protocol);
         e.putString("baseUrl", baseUrl);
         try {
-            if (CredentialStore.retired(apiKey)) throw new IllegalArgumentException();
             writeCredentials(e);
         } catch (Exception unavailable) {
             throw new IllegalStateException("无法安全保存配置");
