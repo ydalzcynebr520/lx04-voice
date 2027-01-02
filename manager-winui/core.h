@@ -85,6 +85,7 @@ struct Context {
     std::shared_ptr<Cancel> cancel=std::make_shared<Cancel>();
     Notify progress=[](S){};
     std::function<void()> protect=[]{};
+    bool autoReconnect=false;
     void test() const { cancel->test(); }
 };
 struct Output { DWORD code; std::string bytes,err; };

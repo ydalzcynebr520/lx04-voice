@@ -12,10 +12,42 @@ int standIn(V const& args){
         std::cerr<<std::string(90000,'b');
         return 7;
     }
-    if(args.size()<3 || args[0]!=L"-s" || args[1]!=L"fixture")return 20;
+    auto folder=executable().parent_path();
+    if(args.size()==2 && args[0]==L"connect" && args[1]==L"fixture:5555"){
+        std::ofstream(folder/L"connect.log",std::ios::binary|std::ios::app)<<"connect\n";
+        fs::remove(folder/L"net-offline");
+        if(fs::exists(folder/L"net-slow"))atomicWrite(folder/L"net-warmup","2");
+        std::cout<<"connected to fixture:5555\n";
+        return 0;
+    }
+    if(args.size()<3 || args[0]!=L"-s" || (args[1]!=L"fixture" && args[1]!=L"fixture:5555"))return 20;
+    auto serial=args[1];
     auto& op=args[2];
-    if(op==L"get-state")std::cout<<"device\n";
-    else if((op==L"connect"||op==L"disconnect")&&args.size()==4&&args[3]==L"fixture")std::cout<<"ok\n";
+    if(op==L"get-state"){
+        if(serial==L"fixture:5555"){
+            if(fs::exists(folder/L"net-offline")){
+                std::cerr<<"error: device 'fixture:5555' not found\n";return 1;
+            }
+            auto warm=folder/L"net-warmup";
+            if(fs::exists(warm)){
+                std::ifstream in(warm);int remaining=0;in>>remaining;in.close();
+                if(remaining>0){
+                    std::ofstream(warm)<<(remaining-1);
+                    std::cerr<<"error: device offline\n";return 1;
+                }
+                fs::remove(warm);
+            }
+        }
+        std::cout<<"device\n";
+    }
+    else if((op==L"connect"||op==L"disconnect")&&args.size()==4&&args[3]==serial){
+        if(serial==L"fixture:5555" && op==L"connect"){
+            std::ofstream(folder/L"connect.log",std::ios::binary|std::ios::app)<<"connect\n";
+            fs::remove(folder/L"net-offline");
+            if(fs::exists(folder/L"net-slow"))atomicWrite(folder/L"net-warmup","2");
+            std::cout<<"connected to fixture:5555\n";
+        }else std::cout<<"ok\n";
+    }
     else if(op==L"shell" && args.size()>=4){
         auto& s=args[3];
         if(s==L"getprop ro.product.model")std::cout<<"LX04\n";
@@ -293,6 +325,20 @@ void exercise(Path const& suite){
             apkChoices(saved,Command::InstallSettings)==V{L"daai-ai-settings-v1.0.0.apk"},L"APK ordering or filtering");
 
     require(command(ctx,Command::Test).find(L"LX04")!=S::npos,L"ADB test read");
+    Context network{Config{L"fixture:5555",stub.wstring(),folder.wstring(),40001}};
+    atomicWrite(folder/L"net-offline","1");
+    rejects([&]{device(network,Page::Device);},L"Offline network ADB accepted without reconnect");
+    require(!fs::exists(folder/L"connect.log")&&fs::exists(folder/L"net-offline"),L"Automatic reconnect ran while disabled");
+    network.autoReconnect=true;
+    auto reconnected=device(network,Page::Device);
+    require(reconnected.at(L"model")==L"LX04"&&fs::exists(folder/L"connect.log")&&!fs::exists(folder/L"net-offline"),
+            L"Network ADB did not reconnect automatically");
+    fs::remove(folder/L"connect.log");
+    atomicWrite(folder/L"net-offline","1");atomicWrite(folder/L"net-slow","1");
+    auto connectReceipt=command(network,Command::Connect);
+    require(connectReceipt.find(L"connected to")!=S::npos&&!fs::exists(folder/L"net-offline")&&!fs::exists(folder/L"net-warmup")&&
+            fs::exists(folder/L"connect.log"),L"Manual connect did not wait for transport readiness");
+    fs::remove(folder/L"net-slow");
     static_assert(pageCount==5&&interval(Page::Settings,Probe::Login)==UINT64_MAX);
     static_assert(interval(Page::Settings,Probe::Preferences)==UINT64_MAX&&interval(Page::Overview,Probe::Preferences)==0);
     static_assert(interval(Page::AI,Probe::Device)==12000);

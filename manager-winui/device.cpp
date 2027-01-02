@@ -60,6 +60,9 @@ bool errorOutput(S const& text){
         if(lowered.find(word)!=S::npos)return true;
     return false;
 }
+bool networkSerial(S const& serial){
+    return serial.find(L':')!=S::npos;
+}
 struct Adb {
     Context const& ctx;
     Path path;
@@ -80,9 +83,41 @@ struct Adb {
     S text(V args,int timeout=6000) const{return trim(decode(call(args,timeout)));}
     S shell(S const& s,int timeout=6000) const{return text({L"shell",s},timeout);}
     S script(S const& s) const{return trim(decode(call({L"shell",L"-T",L"sh"},12000,false,s+L"\n")));}
-    void online() const {
-        auto state=text({L"get-state"},3000);
-        require(state==L"device",L"设备未就绪 · "+state);
+    S state() const {
+        try{
+            auto value=text({L"get-state"},3000);
+            return value==L"device"?S{}:value;
+        }catch(Failure const& e){return e.message;}
+    }
+    void waitOnline(int timeoutMs) const {
+        auto deadline=GetTickCount64()+timeoutMs;
+        for(;;){
+            ctx.test();
+            auto error=state();
+            if(error.empty())return;
+            if(GetTickCount64()>=deadline)fail(error);
+            Sleep(200);
+        }
+    }
+    void online(bool reconnect=false) const {
+        auto error=state();
+        if(error.empty())return;
+        if(reconnect && networkSerial(ctx.cfg.serial)){
+            S note;
+            try{
+                auto result=run(ctx,path,{L"connect",ctx.cfg.serial},5000);
+                note=trim(decode(result.bytes)+L" "+decode(result.err));
+                if(!note.empty())note=redact(note).substr(0,260);
+            }catch(Failure const& e){note=e.message;}
+            try{waitOnline(3000);return;}
+            catch(Failure const& e){
+                auto lowered=lower(note);
+                if(!note.empty() && lowered.find(L"connected to")==S::npos)
+                    fail(L"自动连接失败 · "+note);
+                fail(e.message);
+            }
+        }
+        fail(error);
     }
 };
 
@@ -235,7 +270,7 @@ Fields changeConfig(Context const& ctx,S key,S value){
     return visible(updated);
 }
 Fields device(Context const& ctx,Page page){
-    Adb a(ctx);a.online();
+    Adb a(ctx);a.online(ctx.autoReconnect);
     Fields out{{L"adb",L"在线"}};
     auto safe=[&](S key,auto fn){
         ctx.test();
@@ -292,9 +327,20 @@ S command(Context const& ctx,Command cmd,S value){
     using enum Command;
     Adb a(ctx);
     if(cmd==Connect || cmd==Disconnect){
-        S out=a.text({cmd==Connect?L"connect":L"disconnect",ctx.cfg.serial},10000);
-        if(cmd==Connect)a.online();
-        return out;
+        if(cmd==Disconnect)return a.text({L"disconnect",ctx.cfg.serial},10000);
+        S out;
+        try{out=a.text({L"connect",ctx.cfg.serial},10000);}
+        catch(Failure const& e){out=e.message;}
+        auto lowered=lower(out);
+        if(lowered.find(L"failed")!=S::npos || lowered.find(L"cannot")!=S::npos || lowered.find(L"unable")!=S::npos)
+            fail(L"无法连接设备 · "+redact(out).substr(0,260));
+        try{a.waitOnline(5000);}
+        catch(Failure const& e){
+            if(lowered.find(L"connected to")!=S::npos)
+                fail(L"ADB 已连接但设备尚未就绪 · "+e.message);
+            fail(e.message);
+        }
+        return out.empty()?L"已连接":out;
     }
     a.online();
     if(cmd==Test)return a.shell(L"getprop ro.product.model")+L"  ·  Android "+a.shell(L"getprop ro.build.version.release")+L"  ·  "+ctx.cfg.serial;

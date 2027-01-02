@@ -358,7 +358,7 @@ void Desk::settingsPage(StackPanel p){
     button(r,L"保存设置",[this]{
         auto next=form();
         act(L"保存设置",[next](auto&){checkControlPort(next.port);next.save();return Fields{};},[this,next](auto&){
-            options.targetReady=true;set(L"targetWarning",L"");candidate={};
+            options.targetReady=true;autoConnect=true;set(L"targetWarning",L"");candidate={};
             canStart=canStop=false;diagnostic.clear();occupancy.clear();serviceButtons();
             cfg=next;fillForm(next);aiValues.clear();if(editor)updateEditor();set(L"serial",cfg.serial);set(L"port",to_wstring(cfg.port));
             if(screen){show(screen,false);screen.Source(nullptr);}

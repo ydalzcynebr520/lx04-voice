@@ -166,7 +166,9 @@ void Desk::poll(Probe probe){
     };break;
     default: return;
     }
-    work(int(probe),Context{cfg},task);
+    Context ctx{cfg};
+    if(probe==Probe::Device)ctx.autoReconnect=autoConnect;
+    work(int(probe),ctx,task);
 }
 void Desk::onProbe(Probe probe,Fields const& result){
     bool failed=result.contains(L"error");
@@ -369,6 +371,7 @@ void Desk::deviceAction(Command op,S name,S warning){
         },[this,op](auto& data){
             if(op==Command::Firewall&&active==Page::Device&&visible())dialog(L"5555 防火墙规则",data.at(L"rules"));
             if(op==Command::Disconnect || op==Command::Connect){
+                autoConnect=op==Command::Connect;
                 aiValues.clear();if(editor)updateEditor();
             }
         },op==Command::Firewall||op==Command::Test?TaskMode::PageRead:TaskMode::Cancellable);

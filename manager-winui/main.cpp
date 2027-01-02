@@ -162,7 +162,7 @@ struct Desk {
     TextBlock pageName{nullptr},feedback{nullptr},clockLabel{nullptr};
     Button cancelButton{nullptr};
     Button startService{nullptr},stopService{nullptr},restartService{nullptr},copyReport{nullptr};
-    bool canStart=false,canStop=false;
+    bool canStart=false,canStop=false,autoConnect=true;
     S diagnostic,occupancy;
     void serviceButtons();
     void copyDiagnostic();
