@@ -12,7 +12,7 @@ final class TurnTrace {
         NATIVE_FINISH("native-tts-finish"), TIMER("timer"), SEND_FAILED("tts-send-failed"),
         REPLACED("tts-replaced"), CANCEL("cancel"), WAKE("wake"), ASR_FINAL("asr-final"), MIC("pc-mic"),
         PENDING_STOP("pending-stop"), RELOAD("reload"), DESTROY("destroy"),
-        SHUTDOWN("shutdown"), STUCK("stuck");
+        SHUTDOWN("shutdown"), STUCK("stuck"), DISMISS("overlay-dismissed");
 
         final String code;
         End(String code) { this.code = code; }

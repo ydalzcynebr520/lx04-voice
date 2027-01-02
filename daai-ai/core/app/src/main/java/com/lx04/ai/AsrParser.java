@@ -118,8 +118,13 @@ public class AsrParser {
         if (line == null) return false;
         // "handleDone.status=2/3" is logged even while isDialogContinuous() keeps the window
         // open; treating it as dismiss caused premature session teardown / UI reload loops.
-        return line.contains("[WakeupView]:dismiss")
+        return isOverlayDismissLine(line)
                 || line.contains("[TtsCard]: onWakeupCancel");
+    }
+
+    /** WakeupView dialog actually closed; used to avoid running an AI turn with no visible UI. */
+    public static boolean isOverlayDismissLine(String line) {
+        return line != null && line.contains("[WakeupView]:dismiss");
     }
 
     /**

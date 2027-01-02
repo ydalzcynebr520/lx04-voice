@@ -248,6 +248,10 @@ public final class VoiceRegression {
             require(!cancelled.ok && cancelled.summary.contains("已取消") && cancelled.reason.equals("wake"), "wake");
         }
         require(trace.size() == 12 && trace.last().seq == 40, "trace ring");
+        trace.begin(41, 100, SessionCommands.NONE);
+        TurnTrace.Entry dismissed = trace.finish(End.DISMISS, 500, false, false);
+        require(!dismissed.ok && dismissed.reason.equals("overlay-dismissed")
+                && dismissed.summary.contains("已取消"), "overlay dismiss");
         for (java.lang.reflect.Method m : TurnTrace.class.getDeclaredMethods()) {
             for (Class<?> type : m.getParameterTypes()) require(type != String.class, "no raw trace input " + m);
         }
@@ -406,6 +410,25 @@ public final class VoiceRegression {
         require(cursor.accept(event.replace("123", "456").replace(".100", ".500"), "456", 0), "new pid");
         require(!AsrParser.matchesReply("好", "好的，设置好了"), "short prefix");
         require(!AsrParser.isThinkingPlaceholder("深度思考中还发生了什么"), "real answer");
+        require(AsrParser.isThinkingPlaceholder(ThinkingOverlay.PLACEHOLDER), "placeholder exact");
+        require(AsrParser.isFollowupDismissLine("[WakeupView]:dismiss")
+                && AsrParser.isOverlayDismissLine("[WakeupView]:dismiss")
+                && !AsrParser.isOverlayDismissLine("[TtsCard]: onWakeupCancel"), "overlay dismiss parser");
+        require(ThinkingOverlay.FIRST_DELAY_MS + 1000L < 8000L
+                && ThinkingOverlay.REFRESH_MS + 1000L < 8000L, "placeholder margin before 8s auto-dismiss");
+        require(ThinkingOverlay.FIRST_DELAY_MS
+                        + (ThinkingOverlay.MAX_POSTS - 1L) * ThinkingOverlay.REFRESH_MS >= 180000L + 15000L,
+                "placeholder coverage covers max model deadline");
+        require(ThinkingOverlay.shouldPost(true, true, false, false, false, 0)
+                && !ThinkingOverlay.shouldPost(false, true, false, false, false, 0)
+                && !ThinkingOverlay.shouldPost(true, true, true, false, false, 0)
+                && !ThinkingOverlay.shouldPost(true, true, false, true, false, 0)
+                && !ThinkingOverlay.shouldPost(true, true, false, false, true, 0)
+                && !ThinkingOverlay.shouldPost(true, true, false, false, false, ThinkingOverlay.MAX_POSTS),
+                "placeholder scheduling guards");
+        require(ThinkingOverlay.suppressionPollMs(1000, 0) == 0L
+                && ThinkingOverlay.suppressionPollMs(1000, 4000) == ThinkingOverlay.SUPPRESS_POLL_MS
+                && ThinkingOverlay.suppressionPollMs(1000, 1500) == 500L, "suppression polling");
         ReplyPlayback player = new ReplyPlayback();
         require(!player.started(), "initially idle");
         player.begin("第一轮", 100);

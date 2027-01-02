@@ -182,7 +182,6 @@ public class BridgeService extends Service {
         }
     }
 
-    private static final String THINKING_PLACEHOLDER = "深度思考中......";
     /** 打开爱奇艺/视频播放等需要操作前台界面的工具时，临时推迟原厂思考占位，避免盖住目标应用。 */
     private static volatile long sSuppressOverlayUntil = 0L;
 
@@ -270,29 +269,34 @@ public class BridgeService extends Service {
     /**
      * 模型/联网搜索超过 4.6 秒时，原厂思考页（WakeupView）会在 8 秒自动关闭，导致
      * “先退出思考，过一会才突然输出”。这里发送纯显示的「深度思考中......」占位：
-     * 原厂 Mico 补丁对这段文字只显示不合成/不播报（无声），并且每 6 秒重发一次以重置
-     * WakeupView 的 8 秒自动关闭计时；回复完仍由原厂悬浮窗承载连续对话。
+     * 原厂 Mico 补丁对这段文字只显示不合成/不播报（无声），每 6.8 秒重发一次以重置
+     * WakeupView 的 8 秒自动关闭计时；持续覆盖整个思考/工具链阶段（不再硬性限制 2 次），
+     * 直到最终回答就绪、本轮取消或超时。回复完仍由原厂悬浮窗承载连续对话。
      */
     private final Runnable thinkingKeepAlive = new Runnable() {
         @Override public void run() {
-            if (!available() || !busy || nativeSpeaking || replyTtsRequested) return;
-            // Final reply is ready and waiting for ExpectSpeech ack: do not send a placeholder now,
-            // it would compete with / overwrite the final TTS and look like the window reloaded.
-            if (pendingAfterArm != null) return;
-            if (SystemClock.elapsedRealtime() < sSuppressOverlayUntil) {
+            if (!ThinkingOverlay.shouldPost(available(), busy, nativeSpeaking,
+                    replyTtsRequested, pendingAfterArm != null, thinkingPosts)) return;
+            long now = SystemClock.elapsedRealtime();
+            long wait = ThinkingOverlay.suppressionPollMs(now, sSuppressOverlayUntil);
+            if (wait > 0L) {
                 main.removeCallbacks(this);
-                main.postDelayed(this, 1500L);
+                main.postDelayed(this, wait);
                 return;
             }
-            if (thinkingPosts >= 2) return; // hard cap: max 2 placeholders per turn
-            thinkingPosts++;
-            DiagLog.i(TAG, "thinking > 4.6s -> WakeupView placeholder #" + thinkingPosts);
-            setStatus("深度思考中…");
-            XiaomiBridge.sendAiTts(BridgeService.this, THINKING_PLACEHOLDER, true);
             main.removeCallbacks(this);
-            // 7.2s spacing (was 6s) + max 2 posts reduces WakeupView text reset / reload flash
-            // while still covering slow AI replies up to ~20s.
-            if (thinkingPosts < 2) main.postDelayed(this, 7200L);
+            boolean sent = XiaomiBridge.sendAiTts(BridgeService.this, ThinkingOverlay.PLACEHOLDER, true);
+            if (!sent) {
+                DiagLog.w(TAG, "thinking placeholder send failed; retrying");
+                if (ThinkingOverlay.shouldPost(available(), busy, nativeSpeaking,
+                        replyTtsRequested, pendingAfterArm != null, thinkingPosts))
+                    main.postDelayed(this, ThinkingOverlay.RETRY_MS);
+                return;
+            }
+            thinkingPosts++;
+            setStatus("深度思考中…");
+            DiagLog.i(TAG, "thinking placeholder #" + thinkingPosts + " (WakeupView 8s keepalive)");
+            main.postDelayed(this, ThinkingOverlay.REFRESH_MS);
         }
     };
 
@@ -919,9 +923,17 @@ public class BridgeService extends Service {
                 if (observedTurn == turnSeq && busy && nativeSpeaking) {
                     finishTurn(End.NATIVE_FINISH, line.contains("mReOpenMic=true"), observedAt);
                 }
-            } else {
+            } else if (AsrParser.isFollowupDismissLine(line)) {
                 listeningUntil = 0;
-                if (followupActive && observedAt - followupStartedAt > 1500L) onFollowupDismissed();
+                if (followupActive && observedAt - followupStartedAt > 1500L) {
+                    onFollowupDismissed();
+                } else if (AsrParser.isOverlayDismissLine(line)
+                        && busy && !nativeSpeaking && !replyTtsRequested && pendingAfterArm == null) {
+                    DiagLog.w(TAG, "WakeupView dismissed while thinking -> cancel background seq=" + turnSeq);
+                    cancelAiWork(End.DISMISS);
+                    lastAsrText = lastAsrNorm = lastReplyText = "";
+                    setStatus("运行中 · 等待唤醒");
+                }
             }
         });
     }
@@ -1105,7 +1117,7 @@ public class BridgeService extends Service {
         // final answer is ready; arming early caused placeholder TTS to consume mReOpenMic and
         // produced duplicate arm requests / text reset / dialog reload while the AI was thinking.
         // 若 4.6 秒内还没拿到最终回答，发一条原厂短 TTS 占位，避免思考页 8 秒自动退出。
-        main.postDelayed(thinkingKeepAlive, 4600L);
+        main.postDelayed(thinkingKeepAlive, ThinkingOverlay.FIRST_DELAY_MS);
 
         final long historyGeneration = ChatLog.generation();
         final Cfg turnConfig = cfg;
